@@ -1,4 +1,4 @@
-// CookieLock crypto: one AES-256-GCM key per browser profile.
+// CookieJar crypto: one AES-256-GCM key per browser profile.
 //
 // The key is generated inside the browser with WebCrypto and marked
 // non-extractable, so extension code (and anything that hijacks it) cannot
@@ -20,7 +20,7 @@
 export const PREFIX = "cl2.";
 const LEGACY_PREFIXES = ["cl1."];
 
-const DB_NAME = "cookielock";
+const DB_NAME = "cookiejar";
 const STORE = "keys";
 const KEY_ID = "profile-key-v1";
 

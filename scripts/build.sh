@@ -10,6 +10,6 @@ for target in chrome firefox; do
   cp "manifests/$target.json" "$out/manifest.json"
   # each browser only needs its own background script
   if [ "$target" = chrome ]; then rm "$out/background-firefox.js"; else rm "$out/background-chrome.js"; fi
-  (cd "$out" && zip -qr "../cookielock-$target.zip" .)
+  (cd "$out" && zip -qr "../cookiejar-$target.zip" .)
 done
 echo "Built dist/chrome, dist/firefox and their zips."

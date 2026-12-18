@@ -1,5 +1,5 @@
 {
-  "name": "cookielock",
+  "name": "cookiejar",
   "version": "0.2.0",
   "private": true,
   "description": "Browser extension that encrypts login cookies so they only work in the browser that received them.",

@@ -1,0 +1,29 @@
+name: Release
+
+# Push a tag like v0.1.0 to publish store-ready zips on the Releases page.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test
+      - run: npm run build
+      - name: Source zip for Firefox review
+        run: git archive --prefix=cookiejar/ -o dist/cookiejar-source.zip HEAD
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/cookiejar-chrome.zip dist/cookiejar-firefox.zip dist/cookiejar-source.zip \
+            --title "CookieJar $GITHUB_REF_NAME" --generate-notes
