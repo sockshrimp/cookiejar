@@ -29,6 +29,14 @@ api.storage.onChanged.addListener(() => {
   settingsCache = null;
 });
 
+// ---------- the vault (Chrome backend) ----------
+// On Chrome a locked cookie's ciphertext lives in a companion cookie named
+// `__cj__<name>`; the original slot stays empty (see background-chrome.js).
+export const VAULT_PREFIX = "__cj__";
+export const isVaultName = (name) => name.startsWith(VAULT_PREFIX);
+export const vaultName = (name) => VAULT_PREFIX + name;
+export const realName = (name) => name.slice(VAULT_PREFIX.length);
+
 // ---------- which cookies we protect ----------
 /**
  * We only encrypt cookies that are HttpOnly (page JavaScript can't read them,
@@ -38,7 +46,7 @@ api.storage.onChanged.addListener(() => {
 export function shouldProtect(cookie, settings) {
   if (!settings.enabled) return false;
   if (!cookie.httpOnly || cookie.partitionKey) return false;
-  if (!cookie.value || isEncrypted(cookie.value)) return false;
+  if (!cookie.value || isEncrypted(cookie.value) || isVaultName(cookie.name)) return false;
   if (!IS_FIREFOX && !cookie.secure) return false;
   return !isExcluded(bareDomain(cookie.domain), settings.excluded);
 }
@@ -136,7 +144,11 @@ export async function countLocked() {
  * Registers the popup's message handler. `afterChange` lets a backend do
  * extra work (Chrome rebuilds its header rules) after cookies change.
  */
-export function handlePopupMessages(afterChange = async () => {}) {
+export function handlePopupMessages({
+  afterChange = async () => {},
+  lockExisting: lock = lockExisting,
+  unlockCookies: unlock = unlockCookies,
+} = {}) {
   api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (sender.id !== api.runtime.id) return false;
     (async () => {
@@ -147,7 +159,7 @@ export function handlePopupMessages(afterChange = async () => {}) {
         }
         case "setEnabled": {
           await saveSettings({ enabled: !!msg.enabled });
-          if (msg.enabled) await lockExisting();
+          if (msg.enabled) await lock();
           await afterChange();
           return { ok: true };
         }
@@ -158,20 +170,20 @@ export function handlePopupMessages(afterChange = async () => {}) {
           if (!s.excluded.includes(host)) {
             await saveSettings({ excluded: [...s.excluded, host] });
           }
-          await unlockCookies([host]);
+          await unlock([host]);
           await afterChange();
           return { ok: true };
         }
         case "include": {
           const s = await getSettings();
           await saveSettings({ excluded: s.excluded.filter((h) => h !== msg.host) });
-          await lockExisting();
+          await lock();
           await afterChange();
           return { ok: true };
         }
         case "unlockAll": {
           await saveSettings({ enabled: false });
-          const n = await unlockCookies();
+          const n = await unlock();
           await afterChange();
           return { ok: true, n };
         }
