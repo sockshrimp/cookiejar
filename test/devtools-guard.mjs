@@ -61,7 +61,7 @@ console.log("browser:", await browser.version());
 let page = await browser.newPage();
 await sleep(1500);
 await page.goto("https://site.test/login");
-await sleep(1000);
+await sleep(3000); // locked once the site has been quiet for a second
 await page.goto("https://site.test/");
 const before = await page.evaluate(() => document.body.innerText);
 check("signed in with DevTools closed", () => assert.equal(before, "SIGNED IN"));
