@@ -5,47 +5,50 @@ import {
 } from "../src/crypto.js";
 import {
   parseSetCookie, buildSetCookie, parseCookieHeader, buildCookieHeader, hostMatches, isExcluded,
+  cookieScope, setCookieScope, requestScopes,
 } from "../src/cookies.js";
+
+const S = "s.example.com"; // scope: Secure, Domain=example.com
 
 const newKey = () =>
   crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 
 test("round trip", async () => {
   setKeyForTesting(await newKey());
-  const v = await encryptValue("sid", "abc123==");
+  const v = await encryptValue("sid", "abc123==", S);
   assert.ok(isEncrypted(v));
   assert.match(v.slice(PREFIX.length), /^[A-Za-z0-9_-]+$/); // cookie-safe
-  assert.equal(await decryptValue("sid", v), "abc123==");
+  assert.equal(await decryptValue("sid", v, S), "abc123==");
 });
 
 test("same value encrypts differently each time", async () => {
   setKeyForTesting(await newKey());
-  assert.notEqual(await encryptValue("a", "x"), await encryptValue("a", "x"));
+  assert.notEqual(await encryptValue("a", "x", S), await encryptValue("a", "x", S));
 });
 
 test("stolen cookie does not decrypt in another browser", async () => {
   setKeyForTesting(await newKey());
-  const v = await encryptValue("sid", "secret");
+  const v = await encryptValue("sid", "secret", S);
   setKeyForTesting(await newKey()); // attacker's browser
-  assert.equal(await decryptValue("sid", v), null);
+  assert.equal(await decryptValue("sid", v, S), null);
 });
 
 test("value cannot be moved to another cookie name", async () => {
   setKeyForTesting(await newKey());
-  const v = await encryptValue("sid", "secret");
-  assert.equal(await decryptValue("other", v), null);
+  const v = await encryptValue("sid", "secret", S);
+  assert.equal(await decryptValue("other", v, S), null);
 });
 
 test("tampering is detected", async () => {
   setKeyForTesting(await newKey());
-  const v = await encryptValue("sid", "secret");
+  const v = await encryptValue("sid", "secret", S);
   const flipped = v.slice(0, -2) + (v.at(-2) === "A" ? "B" : "A") + v.at(-1);
-  assert.equal(await decryptValue("sid", flipped), null);
-  assert.equal(await decryptValue("sid", PREFIX + "short"), null);
+  assert.equal(await decryptValue("sid", flipped, S), null);
+  assert.equal(await decryptValue("sid", PREFIX + "short", S), null);
 });
 
 test("plain values pass through", async () => {
-  assert.equal(await decryptValue("a", "plain"), "plain");
+  assert.equal(await decryptValue("a", "plain", S), "plain");
 });
 
 test("parseSetCookie keeps attributes byte-for-byte", () => {
@@ -71,4 +74,39 @@ test("domain matching", () => {
   assert.ok(hostMatches("a.example.com", "example.com"));
   assert.ok(!hostMatches("badexample.com", "example.com"));
   assert.ok(isExcluded("mail.google.com", ["google.com"]));
+});
+
+test("value planted on another site does not decrypt there", async () => {
+  setKeyForTesting(await newKey());
+  const v = await encryptValue("sid", "secret", "s.bank.example");
+  // attacker's site sets sid=<stolen value> and the browser sends it there
+  assert.equal(await decryptValue("sid", v, requestScopes("https://evil.example/")), null);
+  // a sibling site under the same suffix gets nothing either
+  assert.equal(await decryptValue("sid", v, requestScopes("https://notbank.example/")), null);
+  // the real site and its subdomains do
+  assert.equal(await decryptValue("sid", v, requestScopes("https://bank.example/")), "secret");
+  assert.equal(await decryptValue("sid", v, requestScopes("https://www.bank.example/x")), "secret");
+});
+
+test("host-only and Secure are part of the scope", async () => {
+  setKeyForTesting(await newKey());
+  const hostOnly = await encryptValue("sid", "x", "s=bank.example");
+  assert.equal(await decryptValue("sid", hostOnly, requestScopes("https://www.bank.example/")), null);
+  assert.equal(await decryptValue("sid", hostOnly, requestScopes("https://bank.example/")), "x");
+  const secure = await encryptValue("sid", "y", "s.bank.example");
+  assert.equal(await decryptValue("sid", secure, requestScopes("http://bank.example/")), null);
+});
+
+test("legacy cl1 values are recognised but never decrypted", async () => {
+  assert.ok(isEncrypted("cl1.AAAA"));
+  assert.equal(await decryptValue("sid", "cl1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", S), null);
+});
+
+test("scopes from cookies API and Set-Cookie agree", () => {
+  const api = { domain: ".Bank.example", hostOnly: false, secure: true };
+  const sc = parseSetCookie("sid=1; Domain=bank.example; Secure; HttpOnly");
+  assert.equal(cookieScope(api), "s.bank.example");
+  assert.equal(setCookieScope(sc, "www.bank.example"), "s.bank.example");
+  assert.equal(setCookieScope(parseSetCookie("sid=1; HttpOnly"), "www.bank.example"), "n=www.bank.example");
+  assert.equal(cookieScope({ domain: "www.bank.example", hostOnly: true, secure: false }), "n=www.bank.example");
 });

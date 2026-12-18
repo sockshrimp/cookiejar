@@ -13,22 +13,25 @@ real value.
 ## How it works
 
 ```
- website ──Set-Cookie: sid=abc──▶  CookieLock encrypts  ──▶  cookie jar / disk: sid=cl1.Xq9…
- website ◀──Cookie: sid=abc─────   CookieLock decrypts  ◀──  cookie jar:        sid=cl1.Xq9…
+ website ──Set-Cookie: sid=abc──▶  CookieLock encrypts  ──▶  cookie jar / disk: sid=cl2.Xq9…
+ website ◀──Cookie: sid=abc─────   CookieLock decrypts  ◀──  cookie jar:        sid=cl2.Xq9…
 ```
 
 1. On first run the extension creates one random **AES-256-GCM key** for your
    browser profile with WebCrypto. The key is *non-extractable*: no script,
    including the extension itself, can export its raw bytes through the API.
 2. When a site sets an **HttpOnly** cookie (the kind used for login sessions),
-   CookieLock replaces the value with `cl1.<encrypted value>` before it is kept.
+   CookieLock replaces the value with `cl2.<encrypted value>` before it is kept.
 3. When your browser sends that cookie back, CookieLock decrypts it, so the
    website sees exactly what it set. Sites need no changes.
-4. A copied cookie only contains `cl1.…`. Loaded into another browser it is
+4. A copied cookie only contains `cl2.…`. Loaded into another browser it is
    sent as gibberish, and the site treats the visitor as logged out.
 
-Each value uses a fresh random IV and the cookie's name as authenticated data,
-so values can't be swapped between cookies and any tampering is detected.
+Each value uses a fresh random IV. The cookie's name and scope (its domain,
+whether it is host-only, and its Secure flag) are authenticated data, so a
+value only decrypts for the same cookie on the same site. Values can't be
+swapped between cookies, a stolen value planted as a cookie on another site
+is never decrypted for that site, and any tampering is detected.
 
 Only HttpOnly cookies are touched. Page JavaScript can't read those anyway, so
 encrypting them can't break a site's scripts.
@@ -38,7 +41,7 @@ encrypting them can't break a site's scripts.
 | | Firefox (`background-firefox.js`) | Chrome / Edge / Brave (`background-chrome.js`) |
 |---|---|---|
 | Encrypt incoming | Rewrites `Set-Cookie` with blocking `webRequest`, before the cookie is stored. Plaintext never reaches the jar. | Chrome MV3 forbids blocking `webRequest`, so the cookie is re-written encrypted the moment `cookies.onChanged` fires. Chrome writes cookies to disk on a timer (about every 30 s), so the plaintext very rarely reaches disk. |
-| Decrypt outgoing | Rewrites the `Cookie` header with blocking `webRequest`. | In-memory `declarativeNetRequest` **session rules** set the decrypted `Cookie` header per site, path and SameSite context. They are never written to disk and are rebuilt at each start. |
+| Decrypt outgoing | Rewrites the `Cookie` header with blocking `webRequest`. | In-memory `declarativeNetRequest` **session rules** set the decrypted `Cookie` header per site, path and SameSite context. They are never written to disk, are rebuilt at each start, and are removed (fail closed) if they can't be rebuilt. |
 | Cookies covered | HttpOnly | HttpOnly **and** Secure (HTTPS sites) |
 
 ## What it protects against, honestly
@@ -68,15 +71,22 @@ website changes, and is a useful layer until DBSC is everywhere. Chrome on
 Windows also has App-Bound Encryption for its cookie file; CookieLock adds
 protection on top, and on browsers and platforms that lack it.
 
-## Known limitations (v0.1)
+## Known limitations
 
 - **Uninstalling without unlocking logs you out** of sites, because the jar
   still holds encrypted values. Use *More → Unlock everything and pause* first.
 - Chrome: HTTPS sites on a non-default port (e.g. `:8443`) aren't covered by
   the header rules yet; keep such sites excluded.
 - Chrome: SameSite is emulated with the rule's first-party / third-party
-  context. It matches normal browsing but may differ in edge cases
-  (redirect chains, `SameSite=Lax` POST grace period).
+  context and the top-level site, and errs towards sending less. Protected
+  cookies are **not** decrypted for cross-site requests other than top-level
+  navigations (third-party iframes, cross-site `fetch()`), because the rules
+  can't see a request's credentials mode or your third-party-cookie setting.
+  Logins embedded in another site may need *Don't protect this site*.
+- Chrome: same-site requests get protected cookies even when the page asked
+  for none (`fetch(url, {credentials: "omit"})` from a sibling subdomain).
+- Chrome: on a site whose page and API live on different subdomains with only
+  host-only cookies, some requests may arrive logged out; exclude such sites.
 - Partitioned (CHIPS) cookies and private/incognito windows are skipped.
 - If a site misbehaves, open the popup and choose *Don't protect this site*.
   Its cookies are restored to normal.
@@ -100,9 +110,14 @@ CHROME_PATH=/path/to/chrome npm run test:chrome   # real-browser end-to-end test
 
 The end-to-end test runs a local HTTPS site and checks that the stored cookie
 is encrypted, the site still receives the real value (page loads, subdomains,
-`fetch()`), SameSite=Lax is respected cross-site, rotation and logout work,
+`fetch()`, same-site and cross-site navigations), SameSite=Lax is respected
+cross-site and inside cross-site iframes, cookie paths match on `/`
+boundaries, expired cookies stop being sent, rotation and logout work,
 sessions survive a browser restart, and a copied cookie is useless in another
-browser. It needs to bind port 443.
+browser. It also runs attacks: a stolen value planted on another site must
+not be decrypted there, and a non-credentialed cross-site `fetch()` to a
+`Access-Control-Allow-Origin: *` endpoint must not carry cookies. It needs to
+bind port 443.
 
 ## Publishing (free)
 
