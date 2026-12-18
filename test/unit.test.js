@@ -124,3 +124,15 @@ test("Set-Cookie deletion and path helpers", () => {
   assert.equal(setCookiePath(p("a=b"), "https://h/z"), "/");
   assert.equal(cookieAttr("; Path=/a; path=/b", "path"), "/b");
 });
+
+test("Chrome locks only long-lived login tokens", async () => {
+  globalThis.chrome ??= { storage: { onChanged: { addListener() {} } }, runtime: {} };
+  const { isChromeLockable } = await import("../src/common.js");
+  const base = { secure: true, session: false, expirationDate: 2e9, domain: "x.com", name: "s", value: "a".repeat(20) };
+  const st = { volatile: [] };
+  assert.ok(isChromeLockable(base, st));
+  assert.ok(!isChromeLockable({ ...base, session: true, expirationDate: undefined }, st));
+  assert.ok(!isChromeLockable({ ...base, value: "yes" }, st));
+  assert.ok(!isChromeLockable({ ...base, secure: false }, st));
+  assert.ok(!isChromeLockable(base, { volatile: ["x.com|s"] }));
+});

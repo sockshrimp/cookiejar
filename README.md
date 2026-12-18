@@ -42,7 +42,7 @@ encrypting them can't break a site's scripts.
 
 | | Firefox (`background-firefox.js`) | Chrome / Edge / Brave (`background-chrome.js`) |
 |---|---|---|
-| Encrypt incoming | Rewrites `Set-Cookie` with blocking `webRequest`, before the cookie is stored. Plaintext never reaches the jar. | Chrome MV3 forbids blocking `webRequest`, so the moment `cookies.onChanged` fires the cookie is moved into an encrypted companion cookie, `__cj__<name>`, and the original is deleted. Chrome writes cookies to disk on a timer (about every 30 s), so the plaintext very rarely reaches disk. |
+| Encrypt incoming | Rewrites `Set-Cookie` with blocking `webRequest`, before the cookie is stored. Plaintext never reaches the jar. | Chrome MV3 forbids blocking `webRequest`, so once the site is quiet for a second the cookie is moved into an encrypted companion cookie, `__cj__<name>`, and the original is deleted. Chrome writes cookies to disk on a timer (about every 30 s), so the plaintext very rarely reaches disk. |
 | Decrypt outgoing | Rewrites the `Cookie` header with blocking `webRequest`. | In-memory `declarativeNetRequest` **session rules** *append* `name=<real value>` for each locked cookie, per site, path and SameSite context. The browser's own cookies are never replaced, so cookies a site has only just set (login redirects) always go out fresh. Rules are never written to disk, are rebuilt at each start, and are removed (fail closed) if they can't be rebuilt. |
 | Cookies covered | HttpOnly | HttpOnly **and** Secure (HTTPS sites) |
 
@@ -91,11 +91,17 @@ protection on top, and on browsers and platforms that lack it.
   host-only cookies, some requests may arrive logged out; exclude such sites.
 - Chrome: sites also receive the encrypted `__cj__<name>` copies (a few
   hundred bytes each). They are ignored by the site and useless to anyone else.
-- Chrome: when a site replaces a locked cookie and redirects in the same
-  moment (typically at sign-in), the very next request can carry the new
-  value *and*, after it, the old one. Servers that take the first value
-  (Rails/GitHub, PHP, Go, Express and most others) see the new one. A server
-  that takes the last value may show you signed out once; reload to fix.
+- Chrome: only **long-lived login tokens** are locked: Secure + HttpOnly
+  cookies with an expiry date and a value of 16+ characters. Session-only
+  cookies (often rewritten on every page, like GitHub's `_gh_sess`) and short
+  flags are left alone, because putting values back by appending to the
+  `Cookie` header would briefly send a constantly changing cookie twice, and
+  sites like GitHub reject that ("What‽ Your browser did something
+  unexpected"). If a site replaces a locked cookie within 10 minutes of it
+  being locked, CookieJar stops locking that cookie for that site.
+- Chrome: a new cookie is locked once its site has had no new requests for a
+  second (at most 30 s later), so the switch never lands in the middle of a
+  sign-in. Until then it stays in the jar as the site set it.
 - Chrome: SameSite=Strict cookies are added on same-site requests but not on
   typed URLs, bookmarks or reloads, which the rules can't tell apart from
   cross-site links. Sites still see their Lax session cookie there.
