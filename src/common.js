@@ -1,0 +1,167 @@
+// Code shared by the Chrome and Firefox background scripts.
+import { encryptValue, decryptValue, isEncrypted } from "./crypto.js";
+import { bareDomain, isExcluded } from "./cookies.js";
+
+export const api = globalThis.browser ?? globalThis.chrome;
+export const IS_FIREFOX = typeof globalThis.browser !== "undefined" &&
+  typeof globalThis.browser.runtime?.getBrowserInfo === "function";
+
+// ---------- settings ----------
+const DEFAULTS = { enabled: true, excluded: [] };
+let settingsCache = null;
+
+export async function getSettings() {
+  if (!settingsCache) {
+    const stored = await api.storage.local.get(DEFAULTS);
+    settingsCache = { ...DEFAULTS, ...stored };
+  }
+  return settingsCache;
+}
+
+export async function saveSettings(patch) {
+  const next = { ...(await getSettings()), ...patch };
+  settingsCache = next;
+  await api.storage.local.set(next);
+  return next;
+}
+
+api.storage.onChanged.addListener(() => {
+  settingsCache = null;
+});
+
+// ---------- which cookies we protect ----------
+/**
+ * We only encrypt cookies that are HttpOnly (page JavaScript can't read them,
+ * so encrypting them can't break a site's scripts) and not partitioned.
+ * On Chrome we additionally require Secure; see background-chrome.js.
+ */
+export function shouldProtect(cookie, settings) {
+  if (!settings.enabled) return false;
+  if (!cookie.httpOnly || cookie.partitionKey) return false;
+  if (!cookie.value || isEncrypted(cookie.value)) return false;
+  if (!IS_FIREFOX && !cookie.secure) return false;
+  return !isExcluded(bareDomain(cookie.domain), settings.excluded);
+}
+
+// ---------- reading / writing cookies through the cookies API ----------
+export function cookieUrl(cookie, path = cookie.path) {
+  return `http${cookie.secure ? "s" : ""}://${bareDomain(cookie.domain)}${path}`;
+}
+
+/** Writes `cookie` back with a new value, keeping every other attribute. */
+export function setCookieValue(cookie, value) {
+  const details = {
+    url: cookieUrl(cookie),
+    name: cookie.name,
+    value,
+    path: cookie.path,
+    secure: cookie.secure,
+    httpOnly: cookie.httpOnly,
+    storeId: cookie.storeId,
+  };
+  if (!cookie.hostOnly) details.domain = cookie.domain;
+  if (!cookie.session && cookie.expirationDate) details.expirationDate = cookie.expirationDate;
+  if (cookie.sameSite && cookie.sameSite !== "unspecified") details.sameSite = cookie.sameSite;
+  if (IS_FIREFOX && cookie.firstPartyDomain) details.firstPartyDomain = cookie.firstPartyDomain;
+  return api.cookies.set(details);
+}
+
+export async function getAllCookies() {
+  const query = IS_FIREFOX ? { firstPartyDomain: null } : {};
+  const stores = await api.cookies.getAllCookieStores();
+  const lists = await Promise.all(
+    stores.map((s) => api.cookies.getAll({ ...query, storeId: s.id }))
+  );
+  return lists.flat();
+}
+
+/** Encrypts every existing cookie that should be protected. */
+export async function lockExisting() {
+  const settings = await getSettings();
+  let n = 0;
+  for (const c of await getAllCookies()) {
+    if (!shouldProtect(c, settings)) continue;
+    await setCookieValue(c, await encryptValue(c.name, c.value));
+    n++;
+  }
+  return n;
+}
+
+/**
+ * Restores plaintext values. With `onlyHosts`, only cookies for those sites.
+ * Cookies that no longer decrypt (wrong key / corrupt) are deleted, because
+ * the server could never accept them anyway.
+ */
+export async function unlockCookies(onlyHosts = null) {
+  let n = 0;
+  for (const c of await getAllCookies()) {
+    if (!isEncrypted(c.value)) continue;
+    if (onlyHosts && !isExcluded(bareDomain(c.domain), onlyHosts)) continue;
+    const plain = await decryptValue(c.name, c.value);
+    if (plain === null) {
+      const details = { url: cookieUrl(c), name: c.name, storeId: c.storeId };
+      if (IS_FIREFOX && c.firstPartyDomain) details.firstPartyDomain = c.firstPartyDomain;
+      await api.cookies.remove(details);
+    } else {
+      await setCookieValue(c, plain);
+    }
+    n++;
+  }
+  return n;
+}
+
+export async function countLocked() {
+  return (await getAllCookies()).filter((c) => isEncrypted(c.value)).length;
+}
+
+// ---------- popup messages ----------
+/**
+ * Registers the popup's message handler. `afterChange` lets a backend do
+ * extra work (Chrome rebuilds its header rules) after cookies change.
+ */
+export function handlePopupMessages(afterChange = async () => {}) {
+  api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (sender.id !== api.runtime.id) return false;
+    (async () => {
+      switch (msg?.type) {
+        case "status": {
+          const s = await getSettings();
+          return { ...s, locked: await countLocked() };
+        }
+        case "setEnabled": {
+          await saveSettings({ enabled: !!msg.enabled });
+          if (msg.enabled) await lockExisting();
+          await afterChange();
+          return { ok: true };
+        }
+        case "exclude": {
+          const host = String(msg.host || "").toLowerCase();
+          if (!host) return { ok: false };
+          const s = await getSettings();
+          if (!s.excluded.includes(host)) {
+            await saveSettings({ excluded: [...s.excluded, host] });
+          }
+          await unlockCookies([host]);
+          await afterChange();
+          return { ok: true };
+        }
+        case "include": {
+          const s = await getSettings();
+          await saveSettings({ excluded: s.excluded.filter((h) => h !== msg.host) });
+          await lockExisting();
+          await afterChange();
+          return { ok: true };
+        }
+        case "unlockAll": {
+          await saveSettings({ enabled: false });
+          const n = await unlockCookies();
+          await afterChange();
+          return { ok: true, n };
+        }
+        default:
+          return { ok: false };
+      }
+    })().then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
+    return true; // async response
+  });
+}

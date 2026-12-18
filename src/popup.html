@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon32.png" alt="" width="24" height="24">
+    <h1>CookieLock</h1>
+  </header>
+
+  <label class="row toggle">
+    <span>Protect new login cookies</span>
+    <input type="checkbox" id="enabled">
+  </label>
+  <p class="stat"><strong id="locked">–</strong> cookies locked to this browser</p>
+
+  <section id="site" hidden>
+    <p class="host" id="host"></p>
+    <button id="siteToggle"></button>
+    <p class="hint">Turn this off if a site stops working. Its cookies are put back to normal.</p>
+  </section>
+
+  <details>
+    <summary>More</summary>
+    <ul id="excludedList"></ul>
+    <button id="unlockAll" class="danger">Unlock everything and pause</button>
+    <p class="hint">Do this before uninstalling, or sites will log you out.</p>
+  </details>
+
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

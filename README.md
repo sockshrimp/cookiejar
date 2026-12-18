@@ -1,0 +1,135 @@
+# CookieLock
+
+**Encrypts your login cookies so they only work in the browser that received them.**
+Free and open source (MIT). No accounts, no servers, no data collection.
+
+Cookie theft ("pass-the-cookie") is one of the most common ways accounts get
+hijacked: info-stealer malware copies the browser's cookie database, and the
+attacker loads those cookies into their own browser to skip passwords and 2FA.
+CookieLock makes a copied cookie database far less useful: the session cookies
+inside it are ciphertext that only your browser profile can turn back into the
+real value.
+
+## How it works
+
+```
+ website ──Set-Cookie: sid=abc──▶  CookieLock encrypts  ──▶  cookie jar / disk: sid=cl1.Xq9…
+ website ◀──Cookie: sid=abc─────   CookieLock decrypts  ◀──  cookie jar:        sid=cl1.Xq9…
+```
+
+1. On first run the extension creates one random **AES-256-GCM key** for your
+   browser profile with WebCrypto. The key is *non-extractable*: no script,
+   including the extension itself, can export its raw bytes through the API.
+2. When a site sets an **HttpOnly** cookie (the kind used for login sessions),
+   CookieLock replaces the value with `cl1.<encrypted value>` before it is kept.
+3. When your browser sends that cookie back, CookieLock decrypts it, so the
+   website sees exactly what it set. Sites need no changes.
+4. A copied cookie only contains `cl1.…`. Loaded into another browser it is
+   sent as gibberish, and the site treats the visitor as logged out.
+
+Each value uses a fresh random IV and the cookie's name as authenticated data,
+so values can't be swapped between cookies and any tampering is detected.
+
+Only HttpOnly cookies are touched. Page JavaScript can't read those anyway, so
+encrypting them can't break a site's scripts.
+
+### Firefox vs Chrome
+
+| | Firefox (`background-firefox.js`) | Chrome / Edge / Brave (`background-chrome.js`) |
+|---|---|---|
+| Encrypt incoming | Rewrites `Set-Cookie` with blocking `webRequest`, before the cookie is stored. Plaintext never reaches the jar. | Chrome MV3 forbids blocking `webRequest`, so the cookie is re-written encrypted the moment `cookies.onChanged` fires. Chrome writes cookies to disk on a timer (about every 30 s), so the plaintext very rarely reaches disk. |
+| Decrypt outgoing | Rewrites the `Cookie` header with blocking `webRequest`. | In-memory `declarativeNetRequest` **session rules** set the decrypted `Cookie` header per site, path and SameSite context. They are never written to disk and are rebuilt at each start. |
+| Cookies covered | HttpOnly | HttpOnly **and** Secure (HTTPS sites) |
+
+## What it protects against, honestly
+
+**Helps against**
+- Info-stealers and scripts that copy the cookie database (`Cookies` SQLite
+  file, `cookies.sqlite`) and replay it elsewhere.
+- Cookies exported through browser-debugging or sync tools that read the jar.
+- Accidental leaks of cookie files in backups, bug reports or shared profiles.
+
+**Does not fully protect against**
+- Malware that runs as you and targets CookieLock specifically. The key is
+  stored in the extension's IndexedDB in your profile folder. "Non-extractable"
+  stops the API from exporting it, but an attacker who copies the *whole*
+  profile, or reads browser memory, can still get it. CookieLock raises the bar
+  for commodity stealers; it is not a hardware-backed guarantee.
+- Theft on the network or on the website's side (use HTTPS; the site must
+  protect its own sessions).
+- Malicious extensions with cookie permissions, or someone using your unlocked
+  computer directly.
+
+**The real fix is server-side binding.** Google's
+[Device Bound Session Credentials (DBSC)](https://blog.google/security/protecting-cookies-with-device-bound-session-credentials/)
+ties a session to a key in your device's TPM, and the website checks it. It
+needs each website to support it. CookieLock works today, on every site, with no
+website changes, and is a useful layer until DBSC is everywhere. Chrome on
+Windows also has App-Bound Encryption for its cookie file; CookieLock adds
+protection on top, and on browsers and platforms that lack it.
+
+## Known limitations (v0.1)
+
+- **Uninstalling without unlocking logs you out** of sites, because the jar
+  still holds encrypted values. Use *More → Unlock everything and pause* first.
+- Chrome: HTTPS sites on a non-default port (e.g. `:8443`) aren't covered by
+  the header rules yet; keep such sites excluded.
+- Chrome: SameSite is emulated with the rule's first-party / third-party
+  context. It matches normal browsing but may differ in edge cases
+  (redirect chains, `SameSite=Lax` POST grace period).
+- Partitioned (CHIPS) cookies and private/incognito windows are skipped.
+- If a site misbehaves, open the popup and choose *Don't protect this site*.
+  Its cookies are restored to normal.
+
+## Install for development
+
+```bash
+npm run build            # creates dist/chrome, dist/firefox and store zips
+```
+
+- **Chrome / Edge / Brave:** `chrome://extensions` → Developer mode → *Load unpacked* → `dist/chrome`
+- **Firefox (142+):** `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on* → `dist/firefox/manifest.json`
+
+## Tests
+
+```bash
+npm test                                   # crypto + parsing unit tests (Node 20+)
+npm i --no-save puppeteer-core
+CHROME_PATH=/path/to/chrome npm run test:chrome   # real-browser end-to-end test
+```
+
+The end-to-end test runs a local HTTPS site and checks that the stored cookie
+is encrypted, the site still receives the real value (page loads, subdomains,
+`fetch()`), SameSite=Lax is respected cross-site, rotation and logout work,
+sessions survive a browser restart, and a copied cookie is useless in another
+browser. It needs to bind port 443.
+
+## Publishing (free)
+
+- Chrome Web Store: one-time $5 developer fee, upload `dist/cookielock-chrome.zip`.
+- Firefox Add-ons (AMO): free. Upload `dist/cookielock-firefox.zip`; AMO also
+  asks for a source zip (`git archive -o source.zip HEAD`).
+- Edge Add-ons: free, accepts the Chrome zip.
+
+Both stores will ask why you need `<all_urls>` and `cookies`: the extension
+must see cookies on every site to protect them. All processing is local.
+
+Listing text and the privacy policy are in [`store/listing.md`](store/listing.md)
+and [`PRIVACY.md`](PRIVACY.md).
+
+## Project layout
+
+```
+src/crypto.js              key creation/storage, encrypt/decrypt
+src/cookies.js             Set-Cookie / Cookie header parsing
+src/common.js              settings, lock/unlock existing cookies, popup messages
+src/background-firefox.js  Firefox backend (blocking webRequest)
+src/background-chrome.js   Chrome backend (cookies.onChanged + DNR session rules)
+src/popup.*                toolbar popup
+manifests/                 per-browser manifest.json
+test/                      unit + Chrome end-to-end tests
+```
+
+## License
+
+MIT. Use it, fork it, ship it.
