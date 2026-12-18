@@ -99,6 +99,10 @@ keeps your real one (signing in or out *inside* that tab doesn't stick either).
 A "CookieJar" panel in DevTools explains this. Turn the guard off to debug a
 signed-in session, and don't share your screen while it is off.
 
+The guard needs about a second to switch on after DevTools opens (its
+DevTools page has to load); a request sent in that first second can still
+show a real value. Open DevTools before you start sharing, not while.
+
 In Chrome there is also a moment, right after a site sets a new login cookie
 and before CookieJar locks it, when the browser itself sends the new value;
 a request in that moment can show it in the Network panel.

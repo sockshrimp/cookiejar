@@ -70,7 +70,21 @@ await browser.close();
 // 2. DevTools open
 browser = await launch(true);
 page = await browser.newPage();
-await sleep(2500); // DevTools window + CookieJar's DevTools page start
+// Wait until CookieJar's DevTools page has connected and the guard is in
+// the rules (slow CI machines can take several seconds to open DevTools).
+{
+  const sw = await (await browser.waitForTarget((t) => t.type() === "service_worker")).worker();
+  const t0 = Date.now();
+  let ready = false;
+  while (!ready && Date.now() - t0 < 20_000) {
+    ready = await sw.evaluate(async () =>
+      (await chrome.declarativeNetRequest.getSessionRules())
+        .some((r) => r.condition.excludedTabIds?.length));
+    if (!ready) await sleep(250);
+  }
+  console.log(`guard active after ${Date.now() - t0} ms:`, ready);
+  check("DevTools guard switches on when DevTools opens", () => assert.ok(ready));
+}
 const cdp = await page.createCDPSession();
 await cdp.send("Network.enable");
 const shown = [];
