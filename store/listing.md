@@ -18,7 +18,7 @@ CookieLock encrypts your login cookies with a key that only exists in your brows
 • Only touches HttpOnly login cookies, which page scripts can't read anyway
 • Everything happens on your device: no servers, accounts, tracking or ads
 • Turn protection off for any site with one click
-• Free and open source (MIT): https://github.com/sockshrimp/cookielock
+• Free and open source (MIT): https://github.com/sockshrimp/cookiejar
 
 CookieLock makes stolen cookie files far less useful, but it is one layer of defence, not a guarantee. Keep your system and browser updated. Before uninstalling, open the popup and choose "Unlock everything" so you stay logged in.
 
