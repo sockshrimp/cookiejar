@@ -42,7 +42,7 @@ encrypting them can't break a site's scripts.
 
 | | Firefox (`background-firefox.js`) | Chrome / Edge / Brave (`background-chrome.js`) |
 |---|---|---|
-| Encrypt incoming | Rewrites `Set-Cookie` with blocking `webRequest`, before the cookie is stored. Plaintext never reaches the jar. | Chrome MV3 forbids blocking `webRequest`, so once the site is quiet for a second the cookie is moved into an encrypted companion cookie, `__cj__<name>`, and the original is deleted. Chrome writes cookies to disk on a timer (about every 30 s), so the plaintext very rarely reaches disk. |
+| Encrypt incoming | Rewrites `Set-Cookie` with blocking `webRequest`, before the cookie is stored. Plaintext never reaches the jar. | Chrome MV3 forbids blocking `webRequest`, so once the site has been quiet for 5 seconds the cookie is moved into an encrypted companion cookie, `__cj__<name>`, and the original is deleted. Chrome writes cookies to disk on a timer (about every 30 s), so the plaintext very rarely reaches disk. |
 | Decrypt outgoing | Rewrites the `Cookie` header with blocking `webRequest`. | In-memory `declarativeNetRequest` **session rules** *append* `name=<real value>` for each locked cookie, per site, path and SameSite context. The browser's own cookies are never replaced, so cookies a site has only just set (login redirects) always go out fresh. Rules are never written to disk, are rebuilt at each start, and are removed (fail closed) if they can't be rebuilt. |
 | Cookies covered | HttpOnly | HttpOnly **and** Secure (HTTPS sites) |
 
