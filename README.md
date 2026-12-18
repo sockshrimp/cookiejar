@@ -1,30 +1,30 @@
-# CookieLock
+# CookieJar
 
 **Encrypts your login cookies so they only work in the browser that received them.**
 Free and open source (MIT). No accounts, no servers, no data collection.
 
-![What a cookie thief gets with CookieLock installed](store/screenshots/2-how-it-works.png)
+![What a cookie thief gets with CookieJar installed](store/screenshots/2-how-it-works.png)
 
 Cookie theft ("pass-the-cookie") is one of the most common ways accounts get
 hijacked: info-stealer malware copies the browser's cookie database, and the
 attacker loads those cookies into their own browser to skip passwords and 2FA.
-CookieLock makes a copied cookie database far less useful: the session cookies
+CookieJar makes a copied cookie database far less useful: the session cookies
 inside it are ciphertext that only your browser profile can turn back into the
 real value.
 
 ## How it works
 
 ```
- website ──Set-Cookie: sid=abc──▶  CookieLock encrypts  ──▶  cookie jar / disk: sid=cl2.Xq9…
- website ◀──Cookie: sid=abc─────   CookieLock decrypts  ◀──  cookie jar:        sid=cl2.Xq9…
+ website ──Set-Cookie: sid=abc──▶  CookieJar encrypts  ──▶  cookie jar / disk: sid=cl2.Xq9…
+ website ◀──Cookie: sid=abc─────   CookieJar decrypts  ◀──  cookie jar:        sid=cl2.Xq9…
 ```
 
 1. On first run the extension creates one random **AES-256-GCM key** for your
    browser profile with WebCrypto. The key is *non-extractable*: no script,
    including the extension itself, can export its raw bytes through the API.
 2. When a site sets an **HttpOnly** cookie (the kind used for login sessions),
-   CookieLock replaces the value with `cl2.<encrypted value>` before it is kept.
-3. When your browser sends that cookie back, CookieLock decrypts it, so the
+   CookieJar replaces the value with `cl2.<encrypted value>` before it is kept.
+3. When your browser sends that cookie back, CookieJar decrypts it, so the
    website sees exactly what it set. Sites need no changes.
 4. A copied cookie only contains `cl2.…`. Loaded into another browser it is
    sent as gibberish, and the site treats the visitor as logged out.
@@ -55,10 +55,10 @@ encrypting them can't break a site's scripts.
 - Accidental leaks of cookie files in backups, bug reports or shared profiles.
 
 **Does not fully protect against**
-- Malware that runs as you and targets CookieLock specifically. The key is
+- Malware that runs as you and targets CookieJar specifically. The key is
   stored in the extension's IndexedDB in your profile folder. "Non-extractable"
   stops the API from exporting it, but an attacker who copies the *whole*
-  profile, or reads browser memory, can still get it. CookieLock raises the bar
+  profile, or reads browser memory, can still get it. CookieJar raises the bar
   for commodity stealers; it is not a hardware-backed guarantee.
 - Theft on the network or on the website's side (use HTTPS; the site must
   protect its own sessions).
@@ -68,9 +68,9 @@ encrypting them can't break a site's scripts.
 **The real fix is server-side binding.** Google's
 [Device Bound Session Credentials (DBSC)](https://blog.google/security/protecting-cookies-with-device-bound-session-credentials/)
 ties a session to a key in your device's TPM, and the website checks it. It
-needs each website to support it. CookieLock works today, on every site, with no
+needs each website to support it. CookieJar works today, on every site, with no
 website changes, and is a useful layer until DBSC is everywhere. Chrome on
-Windows also has App-Bound Encryption for its cookie file; CookieLock adds
+Windows also has App-Bound Encryption for its cookie file; CookieJar adds
 protection on top, and on browsers and platforms that lack it.
 
 ## Known limitations
@@ -119,7 +119,7 @@ CHROME_PATH=$(readlink -f "$(which microsoft-edge)") npm run test:chrome   # sam
 
 The end-to-end test passes in Chrome for Testing 158 and Microsoft Edge 159
 (Linux). Edge needs no separate code: it runs the Chrome build, and every API
-CookieLock uses (`cookies`, `alarms`, `declarativeNetRequest` session rules
+CookieJar uses (`cookies`, `alarms`, `declarativeNetRequest` session rules
 including `topDomains`) is part of the Chromium version Edge ships.
 
 The end-to-end test runs a local HTTPS site and checks that the stored cookie
@@ -136,12 +136,12 @@ Store screenshots are regenerated with `scripts/screenshots.mjs`.
 
 ## Publishing (free)
 
-- Chrome Web Store: one-time $5 developer fee, upload `dist/cookielock-chrome.zip`.
-- Firefox Add-ons (AMO): free. Upload `dist/cookielock-firefox.zip`; AMO also
+- Chrome Web Store: one-time $5 developer fee, upload `dist/cookiejar-chrome.zip`.
+- Firefox Add-ons (AMO): free. Upload `dist/cookiejar-firefox.zip`; AMO also
   asks for a source zip (`git archive -o source.zip HEAD`).
 - Microsoft Edge Add-ons: free. Register at
   [Partner Center](https://partner.microsoft.com/dashboard/microsoftedge/overview),
-  choose *Create new extension* and upload `dist/cookielock-chrome.zip`
+  choose *Create new extension* and upload `dist/cookiejar-chrome.zip`
   (the Chrome build works unchanged). Use the Edge notes in
   [`store/listing.md`](store/listing.md).
 

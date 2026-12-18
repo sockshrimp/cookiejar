@@ -1,6 +1,6 @@
 # Security policy
 
-CookieLock is a security tool, so bugs that weaken it matter. Thank you for
+CookieJar is a security tool, so bugs that weaken it matter. Thank you for
 looking.
 
 ## Reporting a vulnerability
@@ -14,10 +14,10 @@ reproduce. We aim to reply within a week.
 
 ## In scope
 
-- Ways to recover a plaintext cookie value from what CookieLock stores on disk
+- Ways to recover a plaintext cookie value from what CookieJar stores on disk
   without breaking into the browser process or copying the extension's key.
 - A website or page script being able to read or influence decrypted values.
-- CookieLock sending a cookie somewhere the browser normally would not
+- CookieJar sending a cookie somewhere the browser normally would not
   (wrong site, wrong SameSite context, HTTP instead of HTTPS).
 - Crypto mistakes (IV reuse, missing authentication, weak key generation).
 

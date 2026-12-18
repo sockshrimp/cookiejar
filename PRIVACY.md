@@ -1,8 +1,8 @@
-# CookieLock privacy policy
+# CookieJar privacy policy
 
 _Last updated: 18 December 2026_
 
-CookieLock does not collect, store, sell, or send any personal data.
+CookieJar does not collect, store, sell, or send any personal data.
 
 - **Everything stays on your device.** Cookies are encrypted and decrypted
   locally inside your browser. Nothing is uploaded anywhere.

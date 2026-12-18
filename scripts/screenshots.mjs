@@ -66,7 +66,7 @@ try {
     <div style="flex:1">
       <img src="data:image/png;base64,${icon}" width="96">
       <h1 style="font-size:52px;margin:16px 0">Stolen cookies<br>stop working.</h1>
-      <p style="font-size:24px;line-height:1.5;color:#c9d2e6">CookieLock encrypts your login cookies with a
+      <p style="font-size:24px;line-height:1.5;color:#c9d2e6">CookieJar encrypts your login cookies with a
       key that only exists in your browser. Websites still see the real cookie.</p>
     </div>
     <img src="data:image/png;base64,${popupPng}" style="width:400px;border-radius:12px;

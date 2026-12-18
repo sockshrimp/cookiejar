@@ -1,6 +1,6 @@
 # Contributing
 
-Contributions are welcome. CookieLock is MIT-licensed and will stay free.
+Contributions are welcome. CookieJar is MIT-licensed and will stay free.
 
 ## Getting started
 

@@ -1,5 +1,5 @@
-name: A site broke with CookieLock
-description: A website logs you out or misbehaves while CookieLock is on
+name: A site broke with CookieJar
+description: A website logs you out or misbehaves while CookieJar is on
 labels: [site-compat]
 body:
   - type: input

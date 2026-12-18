@@ -142,7 +142,7 @@ async function buildRules() {
     for (const exact of [true, false]) {
       // exact: requests to `host` itself; !exact: requests to its subdomains
       // that have no cookies of their own (only Domain= cookies apply there).
-      const probeHost = exact ? host : `cookielock-probe.${host}`;
+      const probeHost = exact ? host : `cookiejar-probe.${host}`;
       const paths = exact ? ownPaths : allPaths;
       for (const path of paths) {
         const jar = (await cookiesFor(`https://${probeHost}${path}`, store)).filter(live);
@@ -205,7 +205,7 @@ function rebuildRules() {
       });
       scheduleExpiry();
     } catch (e) {
-      console.error("CookieLock: rule rebuild failed, removing all rules", e);
+      console.error("CookieJar: rule rebuild failed, removing all rules", e);
       await dropRules(() => true);
     }
   });
@@ -219,7 +219,7 @@ async function dropRules(pred) {
     const ids = old.filter(pred).map((r) => r.id);
     if (ids.length) await dnr.updateSessionRules({ removeRuleIds: ids });
   } catch (e) {
-    console.error("CookieLock: could not remove rules", e);
+    console.error("CookieJar: could not remove rules", e);
   }
 }
 
@@ -227,7 +227,7 @@ async function dropRules(pred) {
 // expiry through cookies.onChanged, so rebuild when the next one is due.
 // A timer covers the near term while the worker is awake; an alarm (30 s
 // minimum) covers the rest.
-const EXPIRY_ALARM = "cookielock-expiry";
+const EXPIRY_ALARM = "cookiejar-expiry";
 let expiryTimer = null;
 function scheduleExpiry() {
   clearTimeout(expiryTimer);

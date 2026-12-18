@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "CookieLock",
+  "name": "CookieJar",
   "version": "0.2.0",
   "description": "Encrypts your login cookies so they only work in this browser. Free and open source.",
   "minimum_chrome_version": "141",

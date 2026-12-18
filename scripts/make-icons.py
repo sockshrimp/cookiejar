@@ -1,4 +1,4 @@
-# Draws the CookieLock icon (a cookie with a padlock) at store sizes.
+# Draws the CookieJar icon (a cookie with a padlock) at store sizes.
 import sys
 from PIL import Image, ImageDraw
 out = sys.argv[1]
