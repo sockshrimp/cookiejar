@@ -2,21 +2,50 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <link rel="stylesheet" href="popup.css">
-  <style>body { width: auto; max-width: 640px; padding: 16px; }</style>
+  <meta name="color-scheme" content="light dark">
+  <link rel="stylesheet" href="theme.css">
+  <style>
+    body { padding: 28px; }
+    .panel { max-width: 680px; display: grid; gap: 14px; }
+    .head { display: flex; align-items: center; gap: 18px; }
+    .head img { flex: none; filter: drop-shadow(0 4px 8px rgba(61, 36, 20, .2)); }
+    .head h1 { font-size: 22px; font-weight: 800; margin: 0 0 4px; }
+    .head p { margin: 0; color: var(--muted); font-size: 14px; }
+    .card p { margin: 0; font-size: 13.5px; }
+    .card h2 { font-size: 14px; margin: 0 0 4px; }
+    .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+    .warn { background: var(--warn-soft); border-color: transparent; box-shadow: none; }
+    .warn p { color: var(--ink); }
+  </style>
 </head>
 <body>
-  <header>
-    <img src="icons/icon32.png" alt="" width="24" height="24">
-    <h1>Login cookies are hidden in this tab</h1>
-  </header>
-  <p>While DevTools is open, CookieJar keeps your real login cookies out of
-  this tab's requests. That way the Network panel, screenshots, screen shares
-  and exported HAR files only ever show scrambled <code>cl2.</code> values.</p>
-  <p>Sites in this tab may act as if you are signed out. Close DevTools and
-  reload to sign back in.</p>
-  <p class="hint">Need to debug a signed-in session? Turn off <em>Hide login
-  cookies from DevTools</em> in the CookieJar toolbar popup. Never share your
-  screen or a HAR file while it is off.</p>
+  <div class="panel">
+    <div class="head">
+      <img src="icons/jar.svg" alt="" width="72" height="72">
+      <div>
+        <h1>Login cookies are hidden in this tab</h1>
+        <p>CookieJar keeps the lid on while DevTools is open.</p>
+      </div>
+    </div>
+
+    <div class="steps">
+      <div class="card">
+        <h2>What you'll see</h2>
+        <p>The Network panel, screenshots, screen shares and exported HAR files
+        only ever show scrambled <code>cl2.</code> values.</p>
+      </div>
+      <div class="card">
+        <h2>Signed out here?</h2>
+        <p>Sites in this tab may act as if you are signed out. Close DevTools
+        and reload to sign back in.</p>
+      </div>
+    </div>
+
+    <div class="card warn">
+      <p>Need to debug a signed-in session? Turn off <strong>Hide login cookies
+      from DevTools</strong> under Settings in the CookieJar toolbar popup. Never
+      share your screen or a HAR file while it is off.</p>
+    </div>
+  </div>
 </body>
 </html>

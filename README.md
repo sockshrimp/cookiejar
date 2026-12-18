@@ -187,7 +187,8 @@ browser. It also runs attacks: a stolen value planted on another site must
 not be decrypted there, and a non-credentialed cross-site `fetch()` to a
 `Access-Control-Allow-Origin: *` endpoint must not carry cookies. It needs to
 bind port 443.
-Store screenshots are regenerated with `scripts/screenshots.mjs`.
+Store screenshots are regenerated with `scripts/screenshots.mjs`, and the icons (drawn as SVG in
+`src/icons/`) with `scripts/make-icons.mjs`. Both need `puppeteer-core` and `CHROME_PATH`.
 
 ## Publishing (free)
 

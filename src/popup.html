@@ -2,37 +2,69 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <header>
-    <img src="icons/icon32.png" alt="" width="24" height="24">
+  <header class="top">
+    <img src="icons/jar-small.svg" alt="" width="26" height="26">
     <h1>CookieJar</h1>
+    <span class="pill" id="statusPill">On</span>
   </header>
 
-  <label class="row toggle">
-    <span>Protect new login cookies</span>
-    <input type="checkbox" id="enabled">
-  </label>
-  <p class="stat"><strong id="locked">–</strong> cookies locked to this browser</p>
+  <main>
+    <section class="hero" id="hero">
+      <img class="hero-jar" id="heroJar" src="icons/jar-plain.svg" alt="" width="84" height="84">
+      <div>
+        <p class="count"><strong id="locked">–</strong> <span id="lockedLabel">cookies</span></p>
+        <p class="hero-sub" id="heroSub">locked in the jar. Only this browser can open them.</p>
+      </div>
+    </section>
 
-  <section id="site" hidden>
-    <p class="host" id="host"></p>
-    <button id="siteToggle"></button>
-    <p class="hint">Turn this off if a site stops working. Its cookies are put back to normal.</p>
-  </section>
-
-  <details>
-    <summary>More</summary>
-    <label class="row toggle">
-      <span>Hide login cookies from DevTools</span>
-      <input type="checkbox" id="devtoolsGuard">
+    <label class="card row switch-row">
+      <span>
+        <span class="label">Protect new logins</span>
+        <span class="sub" id="enabledSub">Locks login cookies as you sign in</span>
+      </span>
+      <input type="checkbox" role="switch" class="switch" id="enabled">
     </label>
-    <p class="hint">Keeps real cookie values out of the Network panel, so a screen share or screenshot can't leak them.</p>
-    <ul id="excludedList"></ul>
-    <button id="unlockAll" class="danger">Unlock everything and pause</button>
-    <p class="hint">Do this before uninstalling, or sites will log you out.</p>
-  </details>
+
+    <section class="card site" id="site" hidden>
+      <div class="site-head">
+        <span class="avatar" id="avatar" aria-hidden="true"></span>
+        <span class="site-name">
+          <span class="host" id="host"></span>
+          <span class="chip" id="siteChip"></span>
+        </span>
+      </div>
+      <button id="siteToggle" class="btn" title="If a site misbehaves, turn CookieJar off for it. Its cookies go back to normal."></button>
+    </section>
+
+    <details class="card more">
+      <summary>Settings</summary>
+      <label class="row switch-row">
+        <span>
+          <span class="label">Hide login cookies from DevTools</span>
+          <span class="sub">So screen shares and screenshots can't leak them.</span>
+        </span>
+        <input type="checkbox" role="switch" class="switch" id="devtoolsGuard">
+      </label>
+
+      <h2>Turned off for</h2>
+      <ul id="excludedList" class="excluded"></ul>
+
+      <button id="unlockAll" class="btn danger">Unlock everything and pause</button>
+      <p class="hint">Do this before you uninstall CookieJar.</p>
+    </details>
+  </main>
+
+  <footer>
+    <span>Free &amp; open source</span>
+    <span class="dot">·</span>
+    <a href="https://github.com/sockshrimp/cookiejar" target="_blank" rel="noopener">GitHub</a>
+    <span class="dot">·</span>
+    <span id="version"></span>
+  </footer>
 
   <script src="popup.js" type="module"></script>
 </body>
