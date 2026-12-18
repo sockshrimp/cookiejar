@@ -70,19 +70,22 @@ await browser.close();
 // 2. DevTools open
 browser = await launch(true);
 page = await browser.newPage();
-// Wait until CookieJar's DevTools page has connected and the guard is in
-// the rules (slow CI machines can take several seconds to open DevTools).
+// Wait until CookieJar's DevTools page for *this* tab has connected and the
+// guard is in the rules (slow CI machines can take seconds to open DevTools).
 {
+  await page.goto("https://other.test/"); // no cookies here; lets us find the tab
   const sw = await (await browser.waitForTarget((t) => t.type() === "service_worker")).worker();
+  const tabId = await sw.evaluate(async () =>
+    (await chrome.tabs.query({ url: "https://other.test/*" }))[0]?.id);
   const t0 = Date.now();
   let ready = false;
-  while (!ready && Date.now() - t0 < 20_000) {
-    ready = await sw.evaluate(async () =>
+  while (!ready && Date.now() - t0 < 30_000) {
+    ready = await sw.evaluate(async (id) =>
       (await chrome.declarativeNetRequest.getSessionRules())
-        .some((r) => r.condition.excludedTabIds?.length));
+        .some((r) => r.condition.excludedTabIds?.includes(id)), tabId);
     if (!ready) await sleep(250);
   }
-  console.log(`guard active after ${Date.now() - t0} ms:`, ready);
+  console.log(`guard active for tab ${tabId} after ${Date.now() - t0} ms:`, ready);
   check("DevTools guard switches on when DevTools opens", () => assert.ok(ready));
 }
 const cdp = await page.createCDPSession();
