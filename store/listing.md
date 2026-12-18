@@ -33,3 +33,18 @@ CookieLock makes stolen cookie files far less useful, but it is one layer of def
 
 ## Firefox (AMO) data collection
 None.
+
+## Microsoft Edge Add-ons (Partner Center)
+- Package: `dist/cookielock-chrome.zip` (same as Chrome).
+- Minimum version: Edge 141 (set by `minimum_chrome_version`, which Edge honours).
+- Category: Privacy & Security.
+- Privacy policy URL: https://github.com/sockshrimp/cookielock/blob/main/PRIVACY.md
+- Website / support URL: https://github.com/sockshrimp/cookielock
+- "Does your extension access, collect or transmit personal information?": it
+  accesses cookies to encrypt them locally; nothing is collected or transmitted.
+  Say exactly that and link the privacy policy.
+- Notes for certification: "To test, sign in to any website. Open the toolbar
+  popup: the locked-cookie count goes up and you stay signed in. In DevTools →
+  Application → Cookies the HttpOnly session cookie shows a cl2. value. No
+  account or test credentials are needed."
+- Search terms: cookie theft, session hijacking, privacy, security, encryption

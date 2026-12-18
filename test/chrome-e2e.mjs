@@ -97,6 +97,7 @@ const check = (label, fn) => {
 };
 
 let browser = await launch(true);
+console.log("browser:", await browser.version());
 try {
   await sleep(1500); // let the service worker start
   const page = await browser.newPage();

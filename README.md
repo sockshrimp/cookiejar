@@ -97,7 +97,9 @@ protection on top, and on browsers and platforms that lack it.
 npm run build            # creates dist/chrome, dist/firefox and store zips
 ```
 
-- **Chrome / Edge / Brave:** `chrome://extensions` → Developer mode → *Load unpacked* → `dist/chrome`
+- **Chrome / Brave (141+):** `chrome://extensions` → Developer mode → *Load unpacked* → `dist/chrome`
+- **Microsoft Edge (141+):** `edge://extensions` → Developer mode → *Load unpacked* → `dist/chrome`.
+  Edge uses the same package as Chrome.
 - **Firefox (142+):** `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on* → `dist/firefox/manifest.json`
 
 ## Tests
@@ -106,7 +108,13 @@ npm run build            # creates dist/chrome, dist/firefox and store zips
 npm test                                   # crypto + parsing unit tests (Node 20+)
 npm i --no-save puppeteer-core
 CHROME_PATH=/path/to/chrome npm run test:chrome   # real-browser end-to-end test
+CHROME_PATH=$(readlink -f "$(which microsoft-edge)") npm run test:chrome   # same test in Edge
 ```
+
+The end-to-end test passes in Chrome for Testing 158 and Microsoft Edge 159
+(Linux). Edge needs no separate code: it runs the Chrome build, and every API
+CookieLock uses (`cookies`, `alarms`, `declarativeNetRequest` session rules
+including `topDomains`) is part of the Chromium version Edge ships.
 
 The end-to-end test runs a local HTTPS site and checks that the stored cookie
 is encrypted, the site still receives the real value (page loads, subdomains,
@@ -124,9 +132,13 @@ bind port 443.
 - Chrome Web Store: one-time $5 developer fee, upload `dist/cookielock-chrome.zip`.
 - Firefox Add-ons (AMO): free. Upload `dist/cookielock-firefox.zip`; AMO also
   asks for a source zip (`git archive -o source.zip HEAD`).
-- Edge Add-ons: free, accepts the Chrome zip.
+- Microsoft Edge Add-ons: free. Register at
+  [Partner Center](https://partner.microsoft.com/dashboard/microsoftedge/overview),
+  choose *Create new extension* and upload `dist/cookielock-chrome.zip`
+  (the Chrome build works unchanged). Use the Edge notes in
+  [`store/listing.md`](store/listing.md).
 
-Both stores will ask why you need `<all_urls>` and `cookies`: the extension
+All stores will ask why you need `<all_urls>` and `cookies`: the extension
 must see cookies on every site to protect them. All processing is local.
 
 Listing text and the privacy policy are in [`store/listing.md`](store/listing.md)
