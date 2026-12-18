@@ -42,8 +42,8 @@ encrypting them can't break a site's scripts.
 
 | | Firefox (`background-firefox.js`) | Chrome / Edge / Brave (`background-chrome.js`) |
 |---|---|---|
-| Encrypt incoming | Rewrites `Set-Cookie` with blocking `webRequest`, before the cookie is stored. Plaintext never reaches the jar. | Chrome MV3 forbids blocking `webRequest`, so the cookie is re-written encrypted the moment `cookies.onChanged` fires. Chrome writes cookies to disk on a timer (about every 30 s), so the plaintext very rarely reaches disk. |
-| Decrypt outgoing | Rewrites the `Cookie` header with blocking `webRequest`. | In-memory `declarativeNetRequest` **session rules** set the decrypted `Cookie` header per site, path and SameSite context. They are never written to disk, are rebuilt at each start, and are removed (fail closed) if they can't be rebuilt. |
+| Encrypt incoming | Rewrites `Set-Cookie` with blocking `webRequest`, before the cookie is stored. Plaintext never reaches the jar. | Chrome MV3 forbids blocking `webRequest`, so the moment `cookies.onChanged` fires the cookie is moved into an encrypted companion cookie, `__cj__<name>`, and the original is deleted. Chrome writes cookies to disk on a timer (about every 30 s), so the plaintext very rarely reaches disk. |
+| Decrypt outgoing | Rewrites the `Cookie` header with blocking `webRequest`. | In-memory `declarativeNetRequest` **session rules** *append* `name=<real value>` for each locked cookie, per site, path and SameSite context. The browser's own cookies are never replaced, so cookies a site has only just set (login redirects) always go out fresh. Rules are never written to disk, are rebuilt at each start, and are removed (fail closed) if they can't be rebuilt. |
 | Cookies covered | HttpOnly | HttpOnly **and** Secure (HTTPS sites) |
 
 ## What it protects against, honestly
@@ -89,6 +89,16 @@ protection on top, and on browsers and platforms that lack it.
   for none (`fetch(url, {credentials: "omit"})` from a sibling subdomain).
 - Chrome: on a site whose page and API live on different subdomains with only
   host-only cookies, some requests may arrive logged out; exclude such sites.
+- Chrome: sites also receive the encrypted `__cj__<name>` copies (a few
+  hundred bytes each). They are ignored by the site and useless to anyone else.
+- Chrome: when a site replaces a locked cookie and redirects in the same
+  moment (typically at sign-in), the very next request can carry the new
+  value *and*, after it, the old one. Servers that take the first value
+  (Rails/GitHub, PHP, Go, Express and most others) see the new one. A server
+  that takes the last value may show you signed out once; reload to fix.
+- Chrome: SameSite=Strict cookies are added on same-site requests but not on
+  typed URLs, bookmarks or reloads, which the rules can't tell apart from
+  cross-site links. Sites still see their Lax session cookie there.
 - Partitioned (CHIPS) cookies and private/incognito windows are skipped.
 - If a site misbehaves, open the popup and choose *Don't protect this site*.
   Its cookies are restored to normal.
@@ -158,7 +168,7 @@ src/crypto.js              key creation/storage, encrypt/decrypt
 src/cookies.js             Set-Cookie / Cookie header parsing
 src/common.js              settings, lock/unlock existing cookies, popup messages
 src/background-firefox.js  Firefox backend (blocking webRequest)
-src/background-chrome.js   Chrome backend (cookies.onChanged + DNR session rules)
+src/background-chrome.js   Chrome backend (encrypted __cj__ vault cookies + DNR append rules)
 src/popup.*                toolbar popup
 manifests/                 per-browser manifest.json
 test/                      unit + Chrome end-to-end tests

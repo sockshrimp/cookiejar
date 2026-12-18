@@ -4,36 +4,44 @@
 // (blocking webRequest is reserved for enterprise-installed extensions).
 // So this backend works in two halves:
 //
-//  1. Storage side: when a Secure+HttpOnly cookie lands in the cookie jar,
-//     chrome.cookies.onChanged fires and we immediately overwrite it with
-//     the encrypted value. Chrome flushes the jar to disk on a timer
-//     (roughly every 30 s), so in practice the plaintext rarely hits disk.
+//  1. Storage side ("vault"): when a Secure+HttpOnly cookie lands in the
+//     cookie jar, chrome.cookies.onChanged fires. We store its encrypted
+//     value in a companion cookie named `__cj__<name>` (same domain, path,
+//     expiry and flags) and delete the original. The jar then only holds
+//     ciphertext. Chrome flushes the jar to disk on a timer (about every
+//     30 s), so in practice the plaintext rarely reaches disk.
 //
-//  2. Network side: we keep in-memory declarativeNetRequest *session* rules
-//     that set the Cookie header to the decrypted values for each site.
-//     Session rules are never written to disk and vanish when the browser
-//     closes; they are rebuilt from the encrypted jar on every start.
+//  2. Network side: in-memory declarativeNetRequest *session* rules APPEND
+//     `name=<decrypted value>` to the Cookie header of requests the cookie
+//     applies to. One set of rules per locked cookie, so matching rules add
+//     up to exactly the cookies the browser would have sent. Session rules
+//     are never written to disk and are rebuilt from the vault at each start.
 //
-// Rules are built per (host, cookie path, request context). Request context
-// mirrors SameSite, and errs towards sending *less*:
-//  * same-site requests whose top-level page is on the same site get every
-//    cookie (topDomains also covers the site being framed by another site,
-//    where Chrome itself would treat the requests as cross-site);
-//  * cross-site top-level navigations get Lax/None cookies for GET and None
+// Appending (rather than replacing the whole Cookie header) matters: the
+// browser's own header always stays current. When a site sets or rotates a
+// cookie and redirects at once (every login flow), the new value is in the
+// jar and goes out first, even before CookieJar has caught up. Replacing the
+// header with a snapshot sent the stale pre-login cookies instead, which made
+// e.g. GitHub's sign-in end on a 404.
+//
+// Rules per cookie mirror SameSite, and err towards sending *less*:
+//  * same-site requests whose top-level page is on the same site;
+//  * cross-site top-level navigations: Lax/None cookies for GET, None
 //    cookies for other methods (navigations always carry credentials);
-//  * every other cross-site request gets no rule at all. DNR cannot see a
-//    request's credentials mode or the user's third-party-cookie setting, so
-//    a rule here would attach cookies to `fetch(url)` / `credentials: "omit"`
-//    requests that Chrome sends without cookies. Instead Chrome's own header
-//    is left as it is, which carries only the useless encrypted values.
+//  * no rule for other cross-site requests. DNR cannot see a request's
+//    credentials mode or the user's third-party-cookie setting, so a rule
+//    there would attach cookies to `fetch(url)` / `credentials: "omit"`
+//    requests that Chrome sends without cookies.
 //
 // Fail closed: if the rules cannot be rebuilt, they are all removed. The user
 // may then look logged out, but no stale or wrong cookie is ever sent.
 import { encryptValue, decryptValue, isEncrypted } from "./crypto.js";
-import { bareDomain, hostMatches, cookieScope } from "./cookies.js";
 import {
-  api, getSettings, shouldProtect, setCookieValue, lockExisting, purgeLegacy,
-  handlePopupMessages,
+  bareDomain, hostMatches, cookieScope, parseSetCookie, isDeletion, setCookiePath,
+} from "./cookies.js";
+import {
+  api, getSettings, shouldProtect, setCookieValue, purgeLegacy, cookieUrl,
+  handlePopupMessages, isVaultName, realName, vaultName,
 } from "./common.js";
 
 const dnr = api.declarativeNetRequest;
@@ -83,110 +91,77 @@ function urlCondition(host, path, exact) {
   };
 }
 
-/** Cookies Chrome would attach to `url`, decrypted, in Chrome's own order. */
-async function cookiesFor(url, storeId) {
-  return api.cookies.getAll({ url, storeId });
-}
+const keyOf = (c) => `${c.hostOnly ? "=" : "."}${bareDomain(c.domain)}|${c.path}|${c.name}`;
 
-function labelCount(host) {
-  return host.split(".").length;
-}
-
-// Domains that currently hold an encrypted cookie (null = not computed yet).
+// Domains that currently hold a locked cookie (null = not computed yet).
 let lockedCache = null;
-// Earliest expiry (ms) among cookies the rules depend on.
+// Earliest expiry (ms) among locked cookies.
 let nextExpiry = Infinity;
-function touchesLocked(domain) {
-  if (!lockedCache) return true;
-  const h = bareDomain(domain);
-  return [...lockedCache].some((d) => hostMatches(h, d) || hostMatches(d, h));
-}
+// Cookies being moved into the vault right now (their original is still in
+// the jar for a moment, but its rules must already exist).
+const locking = new Set();
+// rule id -> { name (real cookie name), domain, hostOnly }
+let ruleOwners = new Map();
 
-/** Builds the full set of session rules from the current cookie jar. */
+const now = () => Date.now();
+const live = (c) => c.session || !c.expirationDate || c.expirationDate * 1000 > now();
+
+/** Builds the session rules: a few per locked (vaulted) cookie. */
 async function buildRules() {
-  const store = "0"; // default (non-incognito) store
-  const now = Date.now();
-  const live = (c) => c.session || !c.expirationDate || c.expirationDate * 1000 > now;
-  const all = (await api.cookies.getAll({ storeId: store })).filter(live);
+  const all = (await api.cookies.getAll({ storeId: "0" })).filter(live);
   nextExpiry = Infinity;
+  const owners = new Map();
 
-  const lockedDomains = new Set(
-    all.filter((c) => isEncrypted(c.value)).map((c) => bareDomain(c.domain))
-  );
-  lockedCache = lockedDomains;
-  if (lockedDomains.size === 0) return [];
+  const realKeys = new Set(all.filter((c) => !isVaultName(c.name)).map(keyOf));
+  const vault = all.filter((c) => isVaultName(c.name) && isEncrypted(c.value));
+  lockedCache = new Set(vault.map((c) => bareDomain(c.domain)));
+  if (!vault.length) return { rules: [], owners };
 
-  // Every cookie host that shares a domain tree with a locked cookie needs
-  // a rule, otherwise a broader rule could override its own cookies.
-  const hosts = new Map(); // host -> Set(paths)
-  for (const c of all) {
-    const h = bareDomain(c.domain);
-    const related = [...lockedDomains].some((d) => hostMatches(h, d) || hostMatches(d, h));
-    if (!related) continue;
-    if (!hosts.has(h)) hosts.set(h, new Set(["/"]));
-    hosts.get(h).add(c.path || "/");
-  }
-  // Paths must be known for every related host so specific paths win.
-  const allPaths = new Set([...hosts.values()].flatMap((s) => [...s]));
-  // A host's "site" for topDomains: the broadest related cookie domain it
-  // falls under. Cookies can't be set on public suffixes, so this never
-  // widens to e.g. "co.uk"; at worst it is narrower than the real site.
+  // A host's "site" for topDomains: the broadest cookie domain it falls
+  // under. Cookies can't be set on public suffixes, so this never widens to
+  // e.g. "co.uk"; at worst it is narrower than the real site (sends less).
+  const domains = [...new Set(all.map((c) => bareDomain(c.domain)))];
   const rootOf = (host) =>
-    [...hosts.keys()]
-      .filter((d) => hostMatches(host, d))
-      .reduce((a, b) => (b.length < a.length ? b : a), host);
+    domains.filter((d) => hostMatches(host, d)).reduce((a, b) => (b.length < a.length ? b : a), host);
 
   const rules = [];
   let id = 1;
-  for (const [host, ownPaths] of hosts) {
-    for (const exact of [true, false]) {
-      // exact: requests to `host` itself; !exact: requests to its subdomains
-      // that have no cookies of their own (only Domain= cookies apply there).
-      const probeHost = exact ? host : `cookiejar-probe.${host}`;
-      const paths = exact ? ownPaths : allPaths;
-      for (const path of paths) {
-        const jar = (await cookiesFor(`https://${probeHost}${path}`, store)).filter(live);
-        if (!jar.some((c) => isEncrypted(c.value))) continue; // browser's header is already right
-        const decrypted = [];
-        for (const c of jar) {
-          // Decrypt with the cookie's own scope: a stolen value planted on
-          // another site (or under another name) does not decrypt there.
-          const v = isEncrypted(c.value)
-            ? await decryptValue(c.name, c.value, cookieScope(c))
-            : c.value;
-          if (v === null) continue;
-          decrypted.push({ ...c, value: v });
-          if (!c.session && c.expirationDate) {
-            nextExpiry = Math.min(nextExpiry, c.expirationDate * 1000);
-          }
-        }
-        for (const ctx of CONTEXTS) {
-          const sent = decrypted.filter((c) =>
-            ctx.allow(c.sameSite === "unspecified" ? "lax" : c.sameSite)
-          );
-          const header = sent.map((c) => `${c.name}=${c.value}`).join("; ");
-          const requestHeaders = header
-            ? [{ header: "cookie", operation: "set", value: header }]
-            : [{ header: "cookie", operation: "remove" }];
-          const priority =
-            labelCount(host) * 10000 + (exact ? 5000 : 0) + Math.min(path.length, 999) * 2 + ctx.bonus;
-          rules.push({
-            id: id++,
-            priority,
-            action: { type: "modifyHeaders", requestHeaders },
-            condition: {
-              ...urlCondition(host, path, exact),
-              requestDomains: [host],
-              resourceTypes: ALL_TYPES,
-              ...ctx.cond,
-              ...(ctx.sameSite ? { topDomains: [rootOf(host)] } : {}),
-            },
-          });
-        }
+  for (const v of vault) {
+    const name = realName(v.name);
+    // The site has just set this cookie again and it is not vaulted yet: the
+    // browser sends the new value itself, so don't add the old one.
+    const k = keyOf({ ...v, name });
+    if (realKeys.has(k) && !locking.has(k)) continue;
+    const value = await decryptValue(name, v.value, cookieScope(v));
+    if (value === null) continue; // not ours / planted / corrupt
+    if (!v.session && v.expirationDate) nextExpiry = Math.min(nextExpiry, v.expirationDate * 1000);
+
+    const host = bareDomain(v.domain);
+    const ss = v.sameSite === "unspecified" ? "lax" : v.sameSite;
+    // Host-only cookies go to `host` only; Domain= cookies also to subdomains.
+    for (const exact of v.hostOnly ? [true] : [true, false]) {
+      for (const ctx of CONTEXTS) {
+        if (!ctx.allow(ss)) continue;
+        owners.set(id, { name, domain: host, hostOnly: v.hostOnly });
+        rules.push({
+          id: id++,
+          priority: 1,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders: [{ header: "cookie", operation: "append", value: `${name}=${value}` }],
+          },
+          condition: {
+            ...urlCondition(host, v.path || "/", exact),
+            requestDomains: [host],
+            resourceTypes: ALL_TYPES,
+            ...ctx.cond,
+            ...(ctx.sameSite ? { topDomains: [rootOf(host)] } : {}),
+          },
+        });
       }
     }
   }
-  return rules;
+  return { rules, owners };
 }
 
 // Serialise rebuilds so overlapping cookie events can't interleave.
@@ -197,27 +172,39 @@ function rebuildRules() {
   pending = chain = chain.then(async () => {
     pending = null;
     try {
-      const rules = await buildRules();
+      const { rules, owners } = await buildRules();
       const old = await dnr.getSessionRules();
       await dnr.updateSessionRules({
         removeRuleIds: old.map((r) => r.id),
         addRules: rules,
       });
+      ruleOwners = owners;
       scheduleExpiry();
     } catch (e) {
       console.error("CookieJar: rule rebuild failed, removing all rules", e);
-      await dropRules(() => true);
+      await dropAllRules();
     }
   });
   return pending;
 }
 
-/** Removes session rules matching `pred` right away (no rebuild). */
+/** Removes the rules of cookies whose owner matches `pred` right away. */
 async function dropRules(pred) {
+  const ids = [...ruleOwners].filter(([, o]) => pred(o)).map(([id]) => id);
+  if (!ids.length) return;
+  for (const id of ids) ruleOwners.delete(id);
+  try {
+    await dnr.updateSessionRules({ removeRuleIds: ids });
+  } catch (e) {
+    console.error("CookieJar: could not remove rules", e);
+  }
+}
+
+async function dropAllRules() {
   try {
     const old = await dnr.getSessionRules();
-    const ids = old.filter(pred).map((r) => r.id);
-    if (ids.length) await dnr.updateSessionRules({ removeRuleIds: ids });
+    await dnr.updateSessionRules({ removeRuleIds: old.map((r) => r.id) });
+    ruleOwners = new Map();
   } catch (e) {
     console.error("CookieJar: could not remove rules", e);
   }
@@ -241,45 +228,156 @@ api.alarms.onAlarm.addListener((a) => {
   if (a.name === EXPIRY_ALARM) rebuildRules();
 });
 
-// ---- storage side: encrypt cookies as they land in the jar ----
+// ---- the vault ----
+function sameSlot(a, b) {
+  return a.hostOnly === b.hostOnly && bareDomain(a.domain) === bareDomain(b.domain) && a.path === b.path;
+}
+
+async function findVault(cookie) {
+  const list = await api.cookies.getAll({ name: vaultName(cookie.name), storeId: cookie.storeId });
+  return list.filter((v) => sameSlot(v, cookie));
+}
+
+function removeCookie(c) {
+  return api.cookies.remove({ url: cookieUrl(c), name: c.name, storeId: c.storeId });
+}
+
+/** Moves a plaintext cookie into the vault. `ciphertext` if already encrypted. */
+async function lockCookie(cookie, ciphertext = null) {
+  const value = ciphertext ?? await encryptValue(cookie.name, cookie.value, cookieScope(cookie));
+  // 1. vault copy, 2. rules that add the real value, 3. remove the original.
+  // In between, requests carry the same value twice at most, never none.
+  const k = keyOf(cookie);
+  locking.add(k);
+  try {
+    await setCookieValue({ ...cookie, name: vaultName(cookie.name) }, value);
+    await rebuildRules();
+    await removeCookie(cookie);
+  } finally {
+    locking.delete(k);
+  }
+}
+
+/** Puts a vaulted cookie's real value back into the jar and drops the vault. */
+async function unlockVault(v) {
+  const name = realName(v.name);
+  const plain = await decryptValue(name, v.value, cookieScope(v));
+  if (plain !== null) await setCookieValue({ ...v, name }, plain);
+  await removeCookie(v);
+}
+
+/** Locks every cookie that should be, and moves v0.2 in-place values to the vault. */
+async function lockExisting() {
+  const settings = await getSettings();
+  let n = 0;
+  for (const c of await api.cookies.getAll({ storeId: "0" })) {
+    if (isVaultName(c.name)) continue;
+    if (isEncrypted(c.value)) {
+      // Locked in place by CookieJar 0.2: move it if it is really ours.
+      if (await decryptValue(c.name, c.value, cookieScope(c)) !== null) {
+        await lockCookie(c, c.value);
+        n++;
+      }
+    } else if (shouldProtect(c, settings)) {
+      await lockCookie(c);
+      n++;
+    }
+  }
+  await rebuildRules();
+  return n;
+}
+
+async function unlockCookies(onlyHosts = null) {
+  let n = 0;
+  for (const v of await api.cookies.getAll({ storeId: "0" })) {
+    if (!isVaultName(v.name) || !isEncrypted(v.value)) continue;
+    if (onlyHosts && !onlyHosts.some((h) => hostMatches(bareDomain(v.domain), h))) continue;
+    await unlockVault(v);
+    n++;
+  }
+  await rebuildRules();
+  return n;
+}
+
+// ---- storage side: lock cookies as they land in the jar ----
 api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
   if (cookie.storeId !== "0") return;
-  if (removed) {
-    if (isEncrypted(cookie.value)) {
-      // A locked cookie was deleted (logout) or replaced (session rotation).
-      // Stop sending its old value at once, before the slower full rebuild:
-      // drop every rule for a host this cookie could have been sent to.
-      const d = bareDomain(cookie.domain);
-      await dropRules((r) => (r.condition.requestDomains || []).some(
-        (h) => h === d || (!cookie.hostOnly && hostMatches(h, d))));
-      rebuildRules();
-    } else if (touchesLocked(cookie.domain)) {
-      rebuildRules();
+  if (isVaultName(cookie.name)) {
+    if (removed) {
+      // Logout, expiry or rotation: stop adding the old value at once.
+      const name = realName(cookie.name);
+      await dropRules((o) => o.name === name && o.domain === bareDomain(cookie.domain));
     }
-    return;
-  }
-  if (isEncrypted(cookie.value)) {
     rebuildRules();
     return;
   }
+  if (removed) return; // includes our own removal after vaulting
+
   const settings = await getSettings();
-  if (!shouldProtect(cookie, settings)) {
-    // A plain cookie next to locked ones changes what the rules must send.
-    if (touchesLocked(cookie.domain)) rebuildRules();
+  if (isEncrypted(cookie.value)) {
+    // A v0.2 in-place value, or ciphertext someone planted. Only move ours.
+    if (await decryptValue(cookie.name, cookie.value, cookieScope(cookie)) !== null) {
+      await lockCookie(cookie, cookie.value);
+    }
     return;
   }
-  const locked = await encryptValue(cookie.name, cookie.value, cookieScope(cookie));
-  await setCookieValue(cookie, locked); // fires onChanged again -> rebuild
+  if (shouldProtect(cookie, settings)) {
+    await lockCookie(cookie); // replaces any older vault copy
+    return;
+  }
+  // A value we don't lock (e.g. emptied, or the site is excluded) replaces a
+  // locked one: the old vault copy must go.
+  for (const v of await findVault(cookie)) await removeCookie(v);
 });
+
+// ---- network side: react to Set-Cookie as early as possible ----
+// When a response sets or deletes a cookie we hold in the vault, drop that
+// cookie's rules right away so the old value stops being added, even before
+// cookies.onChanged arrives. Deleting a cookie that only exists in the vault
+// doesn't fire cookies.onChanged at all, so deletions are applied here.
+api.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (!ruleOwners.size || !details.responseHeaders) return;
+    let host;
+    try { host = new URL(details.url).hostname.toLowerCase(); } catch { return; }
+    for (const h of details.responseHeaders) {
+      if (h.name.toLowerCase() !== "set-cookie" || !h.value) continue;
+      for (const line of h.value.split("\n")) {
+        const c = parseSetCookie(line);
+        if (!c) continue;
+        const domain = c.domain || host;
+        const touches = (o) => o.name === c.name &&
+          (o.hostOnly ? !c.domain && o.domain === host : o.domain === domain);
+        dropRules(touches);
+        if (isDeletion(c)) {
+          const path = setCookiePath(c, details.url);
+          api.cookies.getAll({ name: vaultName(c.name), storeId: "0" }).then((list) => {
+            for (const v of list) {
+              const match = v.path === path && (c.domain
+                ? !v.hostOnly && bareDomain(v.domain) === domain
+                : v.hostOnly && bareDomain(v.domain) === host);
+              if (match) removeCookie(v);
+            }
+          });
+        } else {
+          // If no cookies.onChanged follows (e.g. the browser rejected the
+          // cookie), put the rules back.
+          setTimeout(rebuildRules, 2000);
+        }
+      }
+    }
+  },
+  { urls: ["https://*/*", "wss://*/*"] },
+  ["responseHeaders", "extraHeaders"]
+);
 
 api.runtime.onInstalled.addListener(async () => {
   await purgeLegacy();
   await lockExisting();
-  await rebuildRules();
 });
 
 // Service worker start (browser launch or wake-up): rules are memory-only,
 // so make sure they exist before anything else.
 rebuildRules();
 
-handlePopupMessages(rebuildRules);
+handlePopupMessages({ afterChange: rebuildRules, lockExisting, unlockCookies });

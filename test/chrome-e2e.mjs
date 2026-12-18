@@ -28,10 +28,67 @@ execFileSync("openssl", [
 ], { stdio: "ignore" });
 
 let lastTracked = null;
+
+// A login flow shaped like GitHub's: a pre-login session cookie, a POST that
+// rotates it and sets several new HttpOnly cookies (one __Host- prefixed,
+// SameSite=Strict), then an immediate redirect to a page that 404s unless the
+// *new* cookies arrive. Page JavaScript also sets a cookie before submitting.
+function githubLike(req, res, url) {
+  // First occurrence of a name wins, as in Rails/Rack (GitHub), PHP, Go, Express.
+  const ck = {};
+  for (const p of (req.headers.cookie || "").split(/; */).filter(Boolean)) {
+    const k = p.slice(0, p.indexOf("="));
+    if (!(k in ck)) ck[k] = p.slice(p.indexOf("=") + 1);
+  }
+  const html = (b) => { res.setHeader("content-type", "text/html"); res.end(b); };
+  const authed = ck._gh_sess === "authed-sess" && ck.user_session === "USER-SESSION" &&
+    ck["__Host-user_session_same_site"] === "USER-SESSION";
+  if (url.pathname === "/login") {
+    res.setHeader("Set-Cookie", [
+      "_gh_sess=anon-sess; Path=/; Secure; HttpOnly; SameSite=Lax",
+      "logged_in=no; Path=/; Domain=gh.test; Secure; HttpOnly; SameSite=Lax; Max-Age=3600",
+    ]);
+    return html(`<form method="post" action="/session"><button id="go">Sign in</button></form>
+      <script>document.cookie = "tz=Europe%2FLondon; Path=/; Secure";</script>`);
+  }
+  if (url.pathname === "/session" && req.method === "POST") {
+    res.statusCode = 302;
+    res.setHeader("Location", "/sessions/two-factor");
+    res.setHeader("Set-Cookie", [
+      "_gh_sess=authed-sess; Path=/; Secure; HttpOnly; SameSite=Lax",
+      "user_session=USER-SESSION; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=3600",
+      "__Host-user_session_same_site=USER-SESSION; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=3600",
+      "logged_in=yes; Path=/; Domain=gh.test; Secure; HttpOnly; SameSite=Lax; Max-Age=3600",
+    ]);
+    return res.end();
+  }
+  if (url.pathname === "/sessions/two-factor") {
+    if (process.env.DEBUG_GH) console.log("2FA request cookie:", req.headers.cookie);
+    if (!authed || ck.tz !== "Europe%2FLondon") {
+      res.statusCode = 404;
+      return html(`404 (server saw: ${req.headers.cookie || ""})`);
+    }
+    if (req.method === "POST") {
+      res.statusCode = 302;
+      res.setHeader("Location", "/");
+      return res.end();
+    }
+    return html(`<form method="post"><button id="go">Verify</button></form>`);
+  }
+  if (url.pathname === "/lax") {
+    return html(ck.user_session === "USER-SESSION" && ck._gh_sess === "authed-sess" ? "LAX OK" : "SIGNED OUT");
+  }
+  if (url.pathname === "/") {
+    return html(authed && ck.logged_in === "yes" ? "DASHBOARD" : `SIGNED OUT (${req.headers.cookie || ""})`);
+  }
+  res.statusCode = 404;
+  res.end("404");
+}
 const server = https.createServer(
   { key: readFileSync(join(dir, "k.pem")), cert: readFileSync(join(dir, "c.pem")) },
   (req, res) => {
     const url = new URL(req.url, `https://${req.headers.host}`);
+    if (url.hostname === "gh.test") return githubLike(req, res, url);
     if (url.pathname === "/track") {
       lastTracked = req.headers.cookie || "";
       // A public, non-credentialed CORS endpoint: any site may read the
@@ -111,9 +168,13 @@ try {
 
   const cdp = await page.createCDPSession();
   const { cookies } = await cdp.send("Storage.getCookies");
-  const sid = cookies.find((c) => c.name === "sid");
+  // The jar holds only the vault copy (__cj__sid) with ciphertext; the
+  // original slot is empty, so no plaintext is stored anywhere.
+  const sid = cookies.find((c) => c.name === "__cj__sid");
   console.log("jar sid =", sid?.value);
   check("cookie in the jar is encrypted", () => assert.match(sid.value, /^cl2\./));
+  check("no plaintext copy left in the jar", () =>
+    assert.ok(!cookies.some((c) => c.value.includes(SECRET))));
   check("non-HttpOnly cookie left alone", () =>
     assert.equal(cookies.find((c) => c.name === "theme").value, "dark"));
 
@@ -165,14 +226,46 @@ try {
   check("SameSite=Lax respected for cross-site subrequests", () =>
     assert.doesNotMatch(lastTracked ?? "", /sid=/));
 
+  // GitHub-style login: cookies rotate and a redirect follows at once.
+  {
+    await page.goto("https://gh.test/login");
+    await sleep(800); // the pre-login session cookie gets locked
+    await Promise.all([page.waitForNavigation(), page.click("#go")]);
+    const step1 = await page.evaluate(() => document.body.innerText);
+    console.log("after sign-in POST:", step1.slice(0, 200));
+    check("login POST + immediate redirect reaches the 2FA page", () =>
+      assert.match(step1, /Verify/));
+    await Promise.all([page.waitForNavigation(), page.click("#go")]).catch(() => {});
+    const step2 = await page.evaluate(() => document.body.innerText);
+    check("signed in after the 2FA redirect", () => assert.equal(step2, "DASHBOARD"));
+    await sleep(800);
+    const { cookies: ghJar } = await cdp.send("Storage.getCookies");
+    const us = ghJar.find((c) => c.name === "__cj__user_session" && c.domain === "gh.test");
+    check("new session cookie is locked after login", () => assert.match(us?.value ?? "", /^cl2\./));
+    // Same-site navigation: every cookie, SameSite=Strict included.
+    await page.goto("https://gh.test/login-page-placeholder");
+    await Promise.all([
+      page.waitForNavigation(),
+      page.evaluate(() => { location.href = "https://gh.test/"; }),
+    ]);
+    const again = await page.evaluate(() => document.body.innerText);
+    console.log("next visit:", again);
+    check("dashboard loads after cookies are locked", () => assert.equal(again, "DASHBOARD"));
+    // Typed URL / bookmark: Lax session cookie still signs you in.
+    await page.goto("https://gh.test/lax");
+    const typed = await page.evaluate(() => document.body.innerText);
+    check("typed URL still signed in (Lax session cookie)", () => assert.equal(typed, "LAX OK"));
+  }
+
   // --- attacks ---------------------------------------------------------
   // 1. Decryption oracle: an attacker who stole the encrypted jar plants the
   //    stolen value as a cookie on their own site. The extension must not
   //    decrypt it and hand the plaintext to the attacker's server.
   {
     const { cookies: jar } = await cdp.send("Storage.getCookies");
-    const stolen = jar.find((c) => c.name === "sid").value;
+    const stolen = jar.find((c) => c.name === "__cj__sid").value;
     await page.goto(`https://evil.test/plant?n=sid&v=${encodeURIComponent(stolen)}`);
+    await page.goto(`https://evil.test/plant?n=__cj__sid&v=${encodeURIComponent(stolen)}`);
     await sleep(800);
     lastTracked = null;
     await page.goto("https://evil.test/track");
@@ -224,7 +317,7 @@ try {
     const tp = await thief.newPage();
     const tcdp = await tp.createCDPSession();
     await tcdp.send("Network.setCookie", {
-      name: "sid", value: sid.value, domain: ".cookiejar.test", path: "/", secure: true, httpOnly: true,
+      name: "__cj__sid", value: sid.value, domain: ".cookiejar.test", path: "/", secure: true, httpOnly: true,
     });
     await tp.goto("https://cookiejar.test/echo");
     const thiefSeen = await tp.evaluate(() => document.body.innerText);

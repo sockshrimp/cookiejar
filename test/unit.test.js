@@ -110,3 +110,17 @@ test("scopes from cookies API and Set-Cookie agree", () => {
   assert.equal(setCookieScope(parseSetCookie("sid=1; HttpOnly"), "www.bank.example"), "n=www.bank.example");
   assert.equal(cookieScope({ domain: "www.bank.example", hostOnly: true, secure: false }), "n=www.bank.example");
 });
+
+import { isDeletion, setCookiePath, cookieAttr } from "../src/cookies.js";
+
+test("Set-Cookie deletion and path helpers", () => {
+  const p = (l) => parseSetCookie(l);
+  assert.ok(isDeletion(p("a=; Max-Age=0")));
+  assert.ok(isDeletion(p("a=; Expires=Thu, 01 Jan 1970 00:00:00 GMT")));
+  assert.ok(!isDeletion(p("a=b; Max-Age=60")));
+  assert.ok(!isDeletion(p("a=b; Path=/")));
+  assert.equal(setCookiePath(p("a=b; Path=/x"), "https://h/y/z"), "/x");
+  assert.equal(setCookiePath(p("a=b"), "https://h/y/z"), "/y");
+  assert.equal(setCookiePath(p("a=b"), "https://h/z"), "/");
+  assert.equal(cookieAttr("; Path=/a; path=/b", "path"), "/b");
+});

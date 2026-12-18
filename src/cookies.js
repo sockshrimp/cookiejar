@@ -38,6 +38,38 @@ export function parseSetCookie(line) {
   };
 }
 
+/** Value of attribute `name` in a Set-Cookie attrs string (last one wins). */
+export function cookieAttr(attrs, name) {
+  let out = null;
+  for (const a of attrs.split(";")) {
+    const i = a.indexOf("=");
+    const key = (i === -1 ? a : a.slice(0, i)).trim().toLowerCase();
+    if (key === name) out = i === -1 ? "" : a.slice(i + 1).trim();
+  }
+  return out;
+}
+
+/** True if a parsed Set-Cookie deletes the cookie (expired or Max-Age<=0). */
+export function isDeletion(parsed, now = Date.now()) {
+  const maxAge = cookieAttr(parsed.attrs, "max-age");
+  if (maxAge !== null && /^-?\d+$/.test(maxAge)) return Number(maxAge) <= 0;
+  const expires = cookieAttr(parsed.attrs, "expires");
+  if (expires !== null) {
+    const t = Date.parse(expires);
+    if (!Number.isNaN(t)) return t <= now;
+  }
+  return false;
+}
+
+/** Cookie path for a Set-Cookie received for `url` (RFC 6265 5.1.4 / 5.2.4). */
+export function setCookiePath(parsed, url) {
+  const p = cookieAttr(parsed.attrs, "path");
+  if (p && p.startsWith("/")) return p;
+  const path = new URL(url).pathname;
+  const i = path.lastIndexOf("/");
+  return i <= 0 ? "/" : path.slice(0, i);
+}
+
 export function buildSetCookie({ name, value, attrs }) {
   return `${name}=${value}${attrs}`;
 }
