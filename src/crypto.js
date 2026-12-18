@@ -5,11 +5,20 @@
 // export the raw key bytes through the API. It is persisted in the
 // extension's own IndexedDB so it survives restarts.
 //
-// Encrypted cookie values look like:  cl1.<base64url(iv || ciphertext+tag)>
-// The cookie name is bound in as AES-GCM "additional data", so an encrypted
-// value cannot be copied from one cookie name to another.
+// Encrypted cookie values look like:  cl2.<base64url(iv || ciphertext+tag)>
+//
+// The cookie's name and its *scope* (Secure flag, host-only or Domain=, and
+// the domain itself; see cookieScope() in cookies.js) are bound in as AES-GCM
+// "additional data". A value therefore only decrypts for the same cookie name
+// on the same site it was issued for. Without the scope, someone holding a
+// stolen jar could plant a stolen value as a cookie on their own site and the
+// extension would decrypt it and send them the plaintext.
+//
+// "cl1." values (v0.1.0) were bound to the name only. They are still
+// recognised as ours but never decrypted, so they are dropped or deleted.
 
-export const PREFIX = "cl1.";
+export const PREFIX = "cl2.";
+const LEGACY_PREFIXES = ["cl1."];
 
 const DB_NAME = "cookielock";
 const STORE = "keys";
@@ -84,16 +93,29 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 export function isEncrypted(value) {
-  return typeof value === "string" && value.startsWith(PREFIX);
+  return typeof value === "string" &&
+    (value.startsWith(PREFIX) || LEGACY_PREFIXES.some((p) => value.startsWith(p)));
 }
 
-/** Encrypts a cookie value. `name` is authenticated but not encrypted. */
-export async function encryptValue(name, value) {
+export function isLegacy(value) {
+  return typeof value === "string" && LEGACY_PREFIXES.some((p) => value.startsWith(p));
+}
+
+function aad(name, scope) {
+  if (typeof scope !== "string" || !scope) throw new Error("cookie scope required");
+  return enc.encode(`cl2\0${name}\0${scope}`);
+}
+
+/**
+ * Encrypts a cookie value. `name` and `scope` are authenticated but not
+ * encrypted; decryption needs the exact same pair.
+ */
+export async function encryptValue(name, value, scope) {
   const key = await getKey();
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(
     await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv, additionalData: enc.encode(name) },
+      { name: "AES-GCM", iv, additionalData: aad(name, scope) },
       key,
       enc.encode(value)
     )
@@ -105,22 +127,35 @@ export async function encryptValue(name, value) {
 }
 
 /**
- * Decrypts a value made by encryptValue. Returns null if the value was not
- * made by this browser's key (tampered, stolen from elsewhere, or corrupt).
+ * Decrypts a value made by encryptValue. `scopes` is the scope, or a list of
+ * scopes, the value is allowed to belong to (the first that verifies wins).
+ * Returns null if the value was not made by this browser's key for this
+ * cookie name and scope (tampered, stolen, planted on another site, legacy,
+ * or corrupt). Plain values are returned unchanged.
  */
-export async function decryptValue(name, value) {
+export async function decryptValue(name, value, scopes) {
   if (!isEncrypted(value)) return value;
+  if (isLegacy(value)) return null;
+  const list = Array.isArray(scopes) ? scopes : [scopes];
+  let packed;
   try {
-    const key = await getKey();
-    const packed = fromB64u(value.slice(PREFIX.length));
-    if (packed.length < 12 + 16) return null;
-    const pt = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: packed.subarray(0, 12), additionalData: enc.encode(name) },
-      key,
-      packed.subarray(12)
-    );
-    return dec.decode(pt);
+    packed = fromB64u(value.slice(PREFIX.length));
   } catch {
     return null;
   }
+  if (packed.length < 12 + 16) return null;
+  const key = await getKey();
+  for (const scope of list) {
+    try {
+      const pt = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: packed.subarray(0, 12), additionalData: aad(name, scope) },
+        key,
+        packed.subarray(12)
+      );
+      return dec.decode(pt);
+    } catch {
+      // wrong scope / not ours: try the next one
+    }
+  }
+  return null;
 }

@@ -1,6 +1,6 @@
 // Code shared by the Chrome and Firefox background scripts.
-import { encryptValue, decryptValue, isEncrypted } from "./crypto.js";
-import { bareDomain, isExcluded } from "./cookies.js";
+import { encryptValue, decryptValue, isEncrypted, isLegacy } from "./crypto.js";
+import { bareDomain, isExcluded, cookieScope } from "./cookies.js";
 
 export const api = globalThis.browser ?? globalThis.chrome;
 export const IS_FIREFOX = typeof globalThis.browser !== "undefined" &&
@@ -81,7 +81,7 @@ export async function lockExisting() {
   let n = 0;
   for (const c of await getAllCookies()) {
     if (!shouldProtect(c, settings)) continue;
-    await setCookieValue(c, await encryptValue(c.name, c.value));
+    await setCookieValue(c, await encryptValue(c.name, c.value, cookieScope(c)));
     n++;
   }
   return n;
@@ -97,7 +97,7 @@ export async function unlockCookies(onlyHosts = null) {
   for (const c of await getAllCookies()) {
     if (!isEncrypted(c.value)) continue;
     if (onlyHosts && !isExcluded(bareDomain(c.domain), onlyHosts)) continue;
-    const plain = await decryptValue(c.name, c.value);
+    const plain = await decryptValue(c.name, c.value, cookieScope(c));
     if (plain === null) {
       const details = { url: cookieUrl(c), name: c.name, storeId: c.storeId };
       if (IS_FIREFOX && c.firstPartyDomain) details.firstPartyDomain = c.firstPartyDomain;
@@ -105,6 +105,23 @@ export async function unlockCookies(onlyHosts = null) {
     } else {
       await setCookieValue(c, plain);
     }
+    n++;
+  }
+  return n;
+}
+
+/**
+ * Deletes cookies still holding v0.1.0 ("cl1.") values. Those were not bound
+ * to their site and are never decrypted any more, so the sites concerned
+ * would only see junk; deleting them makes the user log in again cleanly.
+ */
+export async function purgeLegacy() {
+  let n = 0;
+  for (const c of await getAllCookies()) {
+    if (!isLegacy(c.value)) continue;
+    const details = { url: cookieUrl(c), name: c.name, storeId: c.storeId };
+    if (IS_FIREFOX && c.firstPartyDomain) details.firstPartyDomain = c.firstPartyDomain;
+    await api.cookies.remove(details);
     n++;
   }
   return n;

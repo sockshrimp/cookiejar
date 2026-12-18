@@ -18,10 +18,21 @@ export function parseSetCookie(line) {
     .split(";")
     .map((a) => a.split("=")[0].trim().toLowerCase())
     .filter(Boolean);
+  // Domain= : the last one wins (RFC 6265 5.3); a leading dot is ignored.
+  let domain = null;
+  for (const a of attrs.split(";")) {
+    const i = a.indexOf("=");
+    if (i !== -1 && a.slice(0, i).trim().toLowerCase() === "domain") {
+      const d = bareDomain(a.slice(i + 1).trim().toLowerCase());
+      domain = d || null;
+    }
+  }
   return {
     name,
     value,
     attrs,
+    domain,
+    secure: attrNames.includes("secure"),
     httpOnly: attrNames.includes("httponly"),
     partitioned: attrNames.includes("partitioned"),
   };
@@ -60,6 +71,46 @@ export function hostMatches(host, domain) {
   const d = bareDomain(domain).toLowerCase();
   const h = host.toLowerCase();
   return h === d || h.endsWith("." + d);
+}
+
+/**
+ * The scope an encrypted value is bound to: Secure flag, host-only ("=") or
+ * Domain= cookie ("."), and the lower-cased domain. E.g. "s.example.com" for
+ * `Domain=example.com; Secure`, "n=www.example.com" for a plain host-only one.
+ */
+export function makeScope({ secure, hostOnly, domain }) {
+  return `${secure ? "s" : "n"}${hostOnly ? "=" : "."}${bareDomain(domain).toLowerCase()}`;
+}
+
+/** Scope of a cookie object from the cookies API. */
+export function cookieScope(cookie) {
+  return makeScope(cookie);
+}
+
+/** Scope of a Set-Cookie line received from `host`. */
+export function setCookieScope(parsed, host) {
+  return parsed.domain
+    ? makeScope({ secure: parsed.secure, hostOnly: false, domain: parsed.domain })
+    : makeScope({ secure: parsed.secure, hostOnly: true, domain: host });
+}
+
+/**
+ * Every scope a cookie sent to `url` can legitimately have: host-only for
+ * this exact host, or Domain= for this host or any parent domain. Secure
+ * cookies only count on https, so a value planted over plain http can never
+ * unlock a Secure cookie's ciphertext.
+ */
+export function requestScopes(url) {
+  const u = new URL(url);
+  const host = u.hostname.toLowerCase().replace(/\.$/, "");
+  const flags = u.protocol === "https:" || u.protocol === "wss:" ? ["s", "n"] : ["n"];
+  const out = [];
+  for (const f of flags) {
+    out.push(`${f}=${host}`);
+    const labels = host.split(".");
+    for (let i = 0; i < labels.length; i++) out.push(`${f}.${labels.slice(i).join(".")}`);
+  }
+  return out;
 }
 
 /** True if this site is on the user's "don't touch" list. */
