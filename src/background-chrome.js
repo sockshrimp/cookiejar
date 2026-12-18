@@ -41,7 +41,7 @@ import {
 } from "./cookies.js";
 import {
   api, getSettings, shouldProtect, setCookieValue, purgeLegacy, cookieUrl,
-  handlePopupMessages, isVaultName, realName, vaultName,
+  handlePopupMessages, isVaultName, realName, vaultName, watchDevtools, guardedTabs,
 } from "./common.js";
 
 const dnr = api.declarativeNetRequest;
@@ -124,6 +124,10 @@ async function buildRules() {
   const rootOf = (host) =>
     domains.filter((d) => hostMatches(host, d)).reduce((a, b) => (b.length < a.length ? b : a), host);
 
+  // DevTools guard: tabs with DevTools open get no real values at all, so the
+  // Network panel (and screenshots or screen shares of it) never shows them.
+  const guard = (await getSettings()).devtoolsGuard ? [...guardedTabs()] : [];
+
   const rules = [];
   let id = 1;
   for (const v of vault) {
@@ -156,6 +160,7 @@ async function buildRules() {
             resourceTypes: ALL_TYPES,
             ...ctx.cond,
             ...(ctx.sameSite ? { topDomains: [rootOf(host)] } : {}),
+            ...(guard.length ? { excludedTabIds: guard } : {}),
           },
         });
       }
@@ -313,6 +318,20 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
   }
   if (removed) return; // includes our own removal after vaulting
 
+  // Set from a tab under the DevTools guard while we hold a locked value for
+  // the same cookie: keep ours, drop the site's (likely anonymous) one. The
+  // response observer may run a moment after this event, so wait briefly.
+  if (guardedTabs().size) {
+    const existing = await findVault(cookie);
+    if (existing.length) {
+      if (!guardWrite(cookie)) await new Promise((r) => setTimeout(r, 300));
+      if (guardWrite(cookie)) {
+        await removeCookie(cookie);
+        return;
+      }
+    }
+  }
+
   const settings = await getSettings();
   if (isEncrypted(cookie.value)) {
     // A v0.2 in-place value, or ciphertext someone planted. Only move ours.
@@ -335,9 +354,34 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
 // cookie's rules right away so the old value stops being added, even before
 // cookies.onChanged arrives. Deleting a cookie that only exists in the vault
 // doesn't fire cookies.onChanged at all, so deletions are applied here.
+// Cookies a site tried to set or delete from a tab under the DevTools guard.
+// Such a tab sends no real values, so the site may think you are signed out
+// and hand out a fresh anonymous cookie; that must not replace your real one.
+const guardWrites = new Map(); // `${name}|${domain}` -> expiry time
+const guardKey = (name, domain) => `${name}|${domain}`;
+function guardWrite(cookie) {
+  const k = guardKey(cookie.name, bareDomain(cookie.domain));
+  const t = guardWrites.get(k);
+  return t !== undefined && t > Date.now();
+}
+
 api.webRequest.onHeadersReceived.addListener(
-  (details) => {
-    if (!ruleOwners.size || !details.responseHeaders) return;
+  async (details) => {
+    if (!details.responseHeaders) return;
+    const guarded = guardedTabs().has(details.tabId) && (await getSettings()).devtoolsGuard;
+    if (guarded) {
+      let host;
+      try { host = new URL(details.url).hostname.toLowerCase(); } catch { return; }
+      for (const h of details.responseHeaders) {
+        if (h.name.toLowerCase() !== "set-cookie" || !h.value) continue;
+        for (const line of h.value.split("\n")) {
+          const c = parseSetCookie(line);
+          if (c) guardWrites.set(guardKey(c.name, c.domain || host), Date.now() + 10_000);
+        }
+      }
+      return; // keep the vault and its rules as they are
+    }
+    if (!ruleOwners.size) return;
     let host;
     try { host = new URL(details.url).hostname.toLowerCase(); } catch { return; }
     for (const h of details.responseHeaders) {
@@ -381,3 +425,4 @@ api.runtime.onInstalled.addListener(async () => {
 rebuildRules();
 
 handlePopupMessages({ afterChange: rebuildRules, lockExisting, unlockCookies });
+watchDevtools(() => rebuildRules());

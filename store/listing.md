@@ -17,6 +17,7 @@ CookieJar encrypts your login cookies with a key that only exists in your browse
 • Works on every website, no changes needed from sites
 • Only touches HttpOnly login cookies, which page scripts can't read anyway
 • Everything happens on your device: no servers, accounts, tracking or ads
+• Screen-share safe: while DevTools is open, real login cookies are kept out of that tab, so a screenshot or shared screen of the Network panel can't leak them
 • Turn protection off for any site with one click
 • Free and open source (MIT): https://github.com/sockshrimp/cookiejar
 
@@ -28,6 +29,8 @@ CookieJar makes stolen cookie files far less useful, but it is one layer of defe
 - host permissions (<all_urls>): login cookies can come from any website, so protection must work on all of them.
 - storage: save the on/off setting and the list of excluded sites.
 - tabs: show the current site's name in the popup so you can exclude it.
+- webRequest (observe only, nothing is blocked or changed): notice when a site replaces or deletes a protected cookie, so the old value stops being sent at once.
+- DevTools page (no permission): tells the extension which tab has DevTools open, so real cookie values are kept out of that tab and can't leak through a screen share or screenshot.
 - Remote code: none. All code is in the package.
 - Data use: no user data is collected or transmitted.
 

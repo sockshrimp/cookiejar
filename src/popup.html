@@ -24,6 +24,11 @@
 
   <details>
     <summary>More</summary>
+    <label class="row toggle">
+      <span>Hide login cookies from DevTools</span>
+      <input type="checkbox" id="devtoolsGuard">
+    </label>
+    <p class="hint">Keeps real cookie values out of the Network panel, so a screen share or screenshot can't leak them.</p>
     <ul id="excludedList"></ul>
     <button id="unlockAll" class="danger">Unlock everything and pause</button>
     <p class="hint">Do this before uninstalling, or sites will log you out.</p>

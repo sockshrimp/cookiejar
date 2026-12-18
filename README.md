@@ -73,6 +73,36 @@ website changes, and is a useful layer until DBSC is everywhere. Chrome on
 Windows also has App-Bound Encryption for its cookie file; CookieJar adds
 protection on top, and on browsers and platforms that lack it.
 
+## Screen sharing and screenshots
+
+Scammers ask people to open DevTools and share their screen, or to send a
+screenshot or HAR file. A login cookie is a password-equivalent string, and
+the Network panel shows the `Cookie` header your browser really sent. Where can
+a real value show up on screen, and what CookieJar does about it:
+
+| Place | Without CookieJar | With CookieJar |
+|---|---|---|
+| DevTools → Application → Cookies | real value | only `__cj__…` / `cl2.` ciphertext |
+| `document.cookie`, console | hidden (HttpOnly) | hidden (HttpOnly) |
+| DevTools → Network → request `Cookie` header, HAR export | real value | **nothing**: while DevTools is open on a tab, CookieJar keeps real values out of that tab's requests (DevTools guard) |
+| DevTools → Network → response `Set-Cookie` while you sign in | real value | **still visible**: the site sends it, and Chrome doesn't let extensions change it. Don't sign in with DevTools open while sharing. |
+| The CookieJar popup, logs | – | never shows or logs values |
+| Inspecting CookieJar's own service worker | – | its in-memory rules contain real values. Never run commands someone sends you in any DevTools console. |
+
+**DevTools guard** (on by default, *More → Hide login cookies from DevTools*):
+CookieJar's DevTools page tells it which tab is being inspected. While DevTools
+is open, that tab's requests carry no real login values, so the Network panel,
+screenshots, screen shares and HAR exports only ever contain ciphertext. The
+site in that tab acts as if you're signed out until you close DevTools and
+reload. If the site hands out a new anonymous session meanwhile, CookieJar
+keeps your real one (signing in or out *inside* that tab doesn't stick either).
+A "CookieJar" panel in DevTools explains this. Turn the guard off to debug a
+signed-in session, and don't share your screen while it is off.
+
+In Chrome there is also a moment, right after a site sets a new login cookie
+and before CookieJar locks it, when the browser itself sends the new value;
+a request in that moment can show it in the Network panel.
+
 ## Known limitations
 
 - **Uninstalling without unlocking logs you out** of sites, because the jar
@@ -125,6 +155,7 @@ npm test                                   # crypto + parsing unit tests (Node 2
 npm i --no-save puppeteer-core
 CHROME_PATH=/path/to/chrome npm run test:chrome   # real-browser end-to-end test
 CHROME_PATH=$(readlink -f "$(which microsoft-edge)") npm run test:chrome   # same test in Edge
+CHROME_PATH=/path/to/chrome xvfb-run -a npm run test:devtools          # DevTools guard (needs a display)
 ```
 
 The end-to-end test passes in Chrome for Testing 158 and Microsoft Edge 159
@@ -170,6 +201,7 @@ src/common.js              settings, lock/unlock existing cookies, popup message
 src/background-firefox.js  Firefox backend (blocking webRequest)
 src/background-chrome.js   Chrome backend (encrypted __cj__ vault cookies + DNR append rules)
 src/popup.*                toolbar popup
+src/devtools*.{html,js}     DevTools guard: hides real cookie values while DevTools is open
 manifests/                 per-browser manifest.json
 test/                      unit + Chrome end-to-end tests
 ```

@@ -7,7 +7,7 @@ export const IS_FIREFOX = typeof globalThis.browser !== "undefined" &&
   typeof globalThis.browser.runtime?.getBrowserInfo === "function";
 
 // ---------- settings ----------
-const DEFAULTS = { enabled: true, excluded: [] };
+const DEFAULTS = { enabled: true, excluded: [], devtoolsGuard: true };
 let settingsCache = null;
 
 export async function getSettings() {
@@ -181,6 +181,11 @@ export function handlePopupMessages({
           await afterChange();
           return { ok: true };
         }
+        case "setDevtoolsGuard": {
+          await saveSettings({ devtoolsGuard: !!msg.on });
+          await afterChange();
+          return { ok: true };
+        }
         case "unlockAll": {
           await saveSettings({ enabled: false });
           const n = await unlock();
@@ -193,4 +198,80 @@ export function handlePopupMessages({
     })().then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
     return true; // async response
   });
+}
+
+// ---------- DevTools guard (screen sharing / screenshots) ----------
+//
+// Browser DevTools show the request headers a page really sent, including
+// the decrypted login cookie, in the Network panel (and in HAR exports).
+// Someone watching a shared screen or a screenshot could copy it from there.
+//
+// devtools.js runs whenever DevTools opens on a tab and keeps a port open to
+// us. While that port is open, the tab is "guarded": its requests carry no
+// real login cookie values, so there is nothing secret to show. The site in
+// that tab acts signed out until DevTools is closed.
+
+const GUARD_PORT = "cookiejar-devtools";
+const guardTabs = new Set();
+const ports = new Map(); // tabId -> Set(port)
+let guardListener = () => {};
+
+export function guardedTabs() {
+  return guardTabs;
+}
+
+/** True if `tabId` must not receive real login cookies right now. */
+export async function isGuarded(tabId) {
+  if (tabId == null || tabId < 0 || !guardTabs.has(tabId)) return false;
+  return (await getSettings()).devtoolsGuard;
+}
+
+function setGuard(tabId, on) {
+  const had = guardTabs.has(tabId);
+  if (on) guardTabs.add(tabId); else guardTabs.delete(tabId);
+  if (had !== on) {
+    api.storage.session?.set({ guardTabs: [...guardTabs] }).catch(() => {});
+    guardListener(tabId, on);
+  }
+}
+
+/**
+ * Starts tracking DevTools windows. `onChange(tabId, guarded)` lets a
+ * backend react (Chrome rebuilds its header rules).
+ */
+export function watchDevtools(onChange) {
+  guardListener = onChange;
+  api.runtime.onConnect.addListener((port) => {
+    if (port.name !== GUARD_PORT || port.sender?.id !== api.runtime.id) return;
+    port.onMessage.addListener((msg) => {
+      const tabId = Number(msg?.tabId);
+      if (!Number.isInteger(tabId) || tabId < 0) return;
+      if (!ports.has(tabId)) ports.set(tabId, new Set());
+      ports.get(tabId).add(port);
+      port.tabId = tabId;
+      setGuard(tabId, true);
+    });
+    port.onDisconnect.addListener(() => {
+      const set = ports.get(port.tabId);
+      if (!set) return;
+      set.delete(port);
+      if (set.size === 0) {
+        ports.delete(port.tabId);
+        setGuard(port.tabId, false);
+      }
+    });
+  });
+  api.tabs.onRemoved.addListener((tabId) => {
+    ports.delete(tabId);
+    setGuard(tabId, false);
+  });
+  // If the background was restarted while DevTools stayed open, keep those
+  // tabs guarded (fail safe); their DevTools reconnect within seconds and
+  // anything that did not reconnect is released.
+  api.storage.session?.get({ guardTabs: [] }).then(({ guardTabs: saved }) => {
+    for (const t of saved) setGuard(t, true);
+    setTimeout(() => {
+      for (const t of saved) if (!ports.has(t)) setGuard(t, false);
+    }, 15_000);
+  }).catch(() => {});
 }
