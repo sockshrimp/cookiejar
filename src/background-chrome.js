@@ -338,12 +338,22 @@ async function unlockCookies(onlyHosts = null) {
 // Moving a cookie into the vault takes two steps (add its rule, delete the
 // original) that can't happen at exactly the same instant. A request sent in
 // between would carry the cookie twice or not at all, and some sites (GitHub)
-// reject a duplicated cookie. So new cookies are locked once no request to
-// their site has started for a moment. Until then the browser keeps sending
-// them as usual (and they stay in memory; Chrome writes cookies to disk only
-// every 30 s or so).
-const QUIET_MS = 1000;
-const MAX_WAIT_MS = 30_000;
+// reject a duplicated cookie or show a 404. So new cookies are locked only
+// once no request to their site has started for a while. Until then the
+// browser keeps sending them as usual (and they stay in memory; Chrome writes
+// cookies to disk only every 30 s or so).
+//
+// "A while" is long on purpose. Sign-in pages often move on by themselves a
+// second or two after the new cookies arrive (GitHub Mobile 2FA: the
+// background poll signs you in, the page shows a tick, then navigates), and
+// that navigation must not land in the middle of a lock. Busy sites that are
+// never quiet that long get a shorter quiet window later on.
+const QUIET_STEPS = [
+  [0, 5000], // waited < 1 min: need 5 s without a request
+  [60_000, 1500], // then 1.5 s
+  [10 * 60_000, 0], // after 10 min, lock anyway
+];
+const quietNeeded = (waited) => QUIET_STEPS.filter(([after]) => waited >= after).pop()[1];
 const activity = new Map(); // host -> { last: ms, open: Map(requestId -> start) }
 
 function track(host) {
@@ -363,11 +373,12 @@ const done = (d) => {
 api.webRequest.onCompleted.addListener(done, { urls: ["https://*/*"] });
 api.webRequest.onErrorOccurred.addListener(done, { urls: ["https://*/*"] });
 
-function siteIsQuiet(domain) {
+function siteIsQuiet(domain, quietMs) {
+  if (quietMs <= 0) return true;
   const now = Date.now();
   for (const [host, a] of activity) {
     if (!hostMatches(host, domain) && !hostMatches(domain, host)) continue;
-    if (now - a.last < QUIET_MS) return false;
+    if (now - a.last < quietMs) return false;
     // Long-lived requests (long polling, streams) don't count after 10 s.
     for (const [id, start] of a.open) {
       if (now - start > 10_000) a.open.delete(id);
@@ -385,7 +396,7 @@ function scheduleLock(cookie) {
   const tick = async () => {
     const first = scheduled.get(k);
     if (first === undefined) return;
-    if (!siteIsQuiet(bareDomain(cookie.domain)) && Date.now() - first < MAX_WAIT_MS) {
+    if (!siteIsQuiet(bareDomain(cookie.domain), quietNeeded(Date.now() - first))) {
       setTimeout(tick, 250);
       return;
     }
@@ -395,7 +406,7 @@ function scheduleLock(cookie) {
       .find((c) => sameSlot(c, cookie));
     if (now && shouldProtect(now, await getSettings())) await lockCookie(now);
   };
-  setTimeout(tick, QUIET_MS);
+  setTimeout(tick, 250);
 }
 
 // ---- storage side: lock cookies as they land in the jar ----
@@ -493,7 +504,13 @@ api.runtime.onInstalled.addListener(async () => {
 });
 
 // Service worker start (browser launch or wake-up): rules are memory-only,
-// so make sure they exist before anything else.
-rebuildRules();
+// so make sure they exist before anything else. Then pick up cookies whose
+// lock was still waiting for a quiet moment when the worker was stopped.
+rebuildRules().then(async () => {
+  const settings = await getSettings();
+  for (const c of await api.cookies.getAll({ storeId: "0" })) {
+    if (!isVaultName(c.name) && !isEncrypted(c.value) && shouldProtect(c, settings)) scheduleLock(c);
+  }
+});
 
 handlePopupMessages({ afterChange: rebuildRules, lockExisting, unlockCookies });

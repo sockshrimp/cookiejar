@@ -34,6 +34,7 @@ let lastTracked = null;
 // with a missing session or a duplicated cookie name gets GitHub's "What‽"
 // page, and the page fires background requests right after it loads.
 let gh2Seq = 0;
+const gh2Mfa = new Map(); // session id -> when the phone approves
 function githubStrict(req, res, url) {
   const raw = (req.headers.cookie || "").split(/; */).filter(Boolean);
   const names = raw.map((p) => p.slice(0, p.indexOf("=")));
@@ -71,6 +72,35 @@ function githubStrict(req, res, url) {
   }
   if (url.pathname === "/dashboard") {
     return html(200, ck.user_session?.startsWith(`US-${sid}-`) ? "DASHBOARD" : "SIGNED OUT");
+  }
+  // GitHub Mobile 2FA: the page polls in the background; the poll that sees
+  // the approval signs the user in (new cookies on an XHR response) and the
+  // page then navigates on its own, after `delay` ms.
+  if (url.pathname === "/mfa") {
+    const delay = Number(url.searchParams.get("delay")) || 0;
+    gh2Mfa.set(sid, Date.now() + 1500); // "approved on the phone" 1.5 s from now
+    return html(200, `<p>Enter 42 in the app</p><script>
+      const poll = async () => {
+        const r = await (await fetch("/mfa/poll", { method: "POST" })).json();
+        if (r.ok) setTimeout(() => { location.href = r.next; }, ${delay});
+        else setTimeout(poll, 400);
+      };
+      poll();</script>`);
+  }
+  if (url.pathname === "/mfa/poll" && req.method === "POST") {
+    const ready = gh2Mfa.get(sid);
+    res.setHeader("content-type", "application/json");
+    if (!ready || Date.now() < ready) { res.setHeader("Set-Cookie", out); return res.end('{"ok":false}'); }
+    gh2Mfa.delete(sid);
+    out.push(`user_session=US-${sid}-${"m".repeat(30)}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=3600`);
+    out.push(`__Host-user_session_same_site=US-${sid}-${"m".repeat(30)}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=3600`);
+    res.setHeader("Set-Cookie", out);
+    return res.end('{"ok":true,"next":"/mfa/done"}');
+  }
+  if (url.pathname === "/mfa/done") {
+    const ok = ck.user_session?.startsWith(`US-${sid}-`) &&
+      ck["__Host-user_session_same_site"] === ck.user_session;
+    return html(ok ? 200 : 404, ok ? "DASHBOARD" : `404 (user_session ${ck.user_session ? "stale" : "missing"})`);
   }
   html(404, "404");
 }
@@ -200,6 +230,9 @@ const check = (label, fn) => {
   try { fn(); console.log("PASS", label); } catch (e) { failed = true; console.log("FAIL", label, "\n ", e.message); }
 };
 
+// CookieJar locks new cookies once their site has had no requests for 5 s.
+const LOCK_WAIT = 6500;
+
 let browser = await launch(true);
 console.log("browser:", await browser.version());
 try {
@@ -211,7 +244,7 @@ try {
   };
 
   await page.goto("https://cookiejar.test/login");
-  await sleep(2000); // cookies.onChanged -> encrypt -> rebuild rules
+  await sleep(LOCK_WAIT); // site quiet -> encrypt -> vault + rules
 
   const cdp = await page.createCDPSession();
   const { cookies } = await cdp.send("Storage.getCookies");
@@ -276,7 +309,7 @@ try {
   // GitHub-style login: cookies rotate and a redirect follows at once.
   {
     await page.goto("https://gh.test/login");
-    await sleep(2000); // the pre-login session cookie gets locked
+    await sleep(LOCK_WAIT); // the pre-login session cookie gets locked
     await Promise.all([page.waitForNavigation(), page.click("#go")]);
     const step1 = await page.evaluate(() => document.body.innerText);
     console.log("after sign-in POST:", step1.slice(0, 200));
@@ -285,7 +318,7 @@ try {
     await Promise.all([page.waitForNavigation(), page.click("#go")]).catch(() => {});
     const step2 = await page.evaluate(() => document.body.innerText);
     check("signed in after the 2FA redirect", () => assert.equal(step2, "DASHBOARD"));
-    await sleep(2000);
+    await sleep(LOCK_WAIT);
     const { cookies: ghJar } = await cdp.send("Storage.getCookies");
     const us = ghJar.find((c) => c.name === "__cj__user_session" && c.domain === "gh.test");
     check("new session cookie is locked after login", () => assert.match(us?.value ?? "", /^cl2\./));
@@ -314,6 +347,18 @@ try {
     console.log(`gh2 sign-in after ${wait} ms:`, t.slice(0, 120));
     check(`sign-in with a session cookie that changes on every response (submit after ${wait} ms)`,
       () => assert.equal(t, "DASHBOARD"));
+  }
+
+  // GitHub Mobile 2FA: signed in by a background poll, then the page moves on
+  // by itself. Covers the moments around CookieJar locking the new cookies.
+  for (const delay of [0, 300, 900, 1100, 1300, 1600, 2500]) {
+    await page.goto("https://gh2.test/logout");
+    await page.goto(`https://gh2.test/mfa?delay=${delay}`);
+    await page.waitForFunction(() => location.pathname === "/mfa/done", { timeout: 15000 });
+    await page.waitForFunction(() => document.body?.innerText, { timeout: 5000 });
+    const t = await page.evaluate(() => document.body.innerText);
+    console.log(`gh2 mobile 2FA, page moves on after ${delay} ms:`, t.slice(0, 120));
+    check(`mobile 2FA sign-in, redirect ${delay} ms after approval`, () => assert.equal(t, "DASHBOARD"));
   }
 
   // --- attacks ---------------------------------------------------------
