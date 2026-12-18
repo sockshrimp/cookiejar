@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Unit tests
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Lint Firefox package
+        run: npx --yes web-ext lint --source-dir dist/firefox --self-hosted
+      - name: Install Chrome for Testing
+        id: chrome
+        run: |
+          npx --yes @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/browsers" | tee out.txt
+          echo "path=$(tail -1 out.txt | cut -d' ' -f2-)" >> "$GITHUB_OUTPUT"
+      - name: End-to-end test in Chrome
+        run: |
+          npm i --no-save puppeteer-core
+          # the test site listens on port 443
+          sudo env "PATH=$PATH" CHROME_PATH="${{ steps.chrome.outputs.path }}" npm run test:chrome

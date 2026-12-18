@@ -1,0 +1,29 @@
+name: Release
+
+# Push a tag like v0.1.0 to publish store-ready zips on the Releases page.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test
+      - run: npm run build
+      - name: Source zip for Firefox review
+        run: git archive --prefix=cookielock/ -o dist/cookielock-source.zip HEAD
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/cookielock-chrome.zip dist/cookielock-firefox.zip dist/cookielock-source.zip \
+            --title "CookieLock $GITHUB_REF_NAME" --generate-notes

@@ -3,6 +3,8 @@
 **Encrypts your login cookies so they only work in the browser that received them.**
 Free and open source (MIT). No accounts, no servers, no data collection.
 
+![What a cookie thief gets with CookieLock installed](store/screenshots/2-how-it-works.png)
+
 Cookie theft ("pass-the-cookie") is one of the most common ways accounts get
 hijacked: info-stealer malware copies the browser's cookie database, and the
 attacker loads those cookies into their own browser to skip passwords and 2FA.
@@ -92,6 +94,10 @@ npm run build            # creates dist/chrome, dist/firefox and store zips
 
 ## Tests
 
+CI runs all of these on every push and pull request
+(`.github/workflows/ci.yml`). Pushing a tag like `v0.1.0` builds the store zips
+and attaches them to a GitHub Release.
+
 ```bash
 npm test                                   # crypto + parsing unit tests (Node 20+)
 npm i --no-save puppeteer-core
@@ -103,6 +109,7 @@ is encrypted, the site still receives the real value (page loads, subdomains,
 `fetch()`), SameSite=Lax is respected cross-site, rotation and logout work,
 sessions survive a browser restart, and a copied cookie is useless in another
 browser. It needs to bind port 443.
+Store screenshots are regenerated with `scripts/screenshots.mjs`.
 
 ## Publishing (free)
 
