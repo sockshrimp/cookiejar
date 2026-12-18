@@ -49,12 +49,18 @@ export const slotKey = (c) => `${bareDomain(c.domain)}|${c.name}`;
  *  - Secure, with an expiry date (session-only cookies such as GitHub's
  *    _gh_sess are often rewritten on every response),
  *  - a value of 16+ characters (short flags like logged_in=yes are no secret),
+ *  - not SameSite=None: such cookies exist to be sent cross-site (sign-in
+ *    pages inside other sites' frames, cross-site fetches with credentials,
+ *    single sign-on between e.g. login.microsoftonline.com and office.com),
+ *    which DNR can't reproduce: it can't see a request's credentials mode or
+ *    the third-party-cookie setting. Locking them broke such sign-ins.
  *  - not marked "volatile": a site that replaced a locked cookie soon after
  *    it was locked shows it rotates it, so CookieJar leaves it alone after.
  */
 export function isChromeLockable(cookie, settings) {
   if (!cookie.secure || cookie.session || !cookie.expirationDate) return false;
   if (cookie.value.length < 16) return false;
+  if (cookie.sameSite === "no_restriction") return false;
   return !(settings.volatile || []).includes(slotKey(cookie));
 }
 

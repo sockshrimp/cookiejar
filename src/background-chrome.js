@@ -26,8 +26,9 @@
 //
 // Rules per cookie mirror SameSite, and err towards sending *less*:
 //  * same-site requests whose top-level page is on the same site;
-//  * cross-site top-level navigations: Lax/None cookies for GET, None
-//    cookies for other methods (navigations always carry credentials);
+//  * cross-site top-level GET navigations: Lax cookies. SameSite=None
+//    cookies are never locked on Chrome (see isChromeLockable), because
+//    their cross-site uses can't be reproduced reliably;
 //  * no rule for other cross-site requests. DNR cannot see a request's
 //    credentials mode or the user's third-party-cookie setting, so a rule
 //    there would attach cookies to `fetch(url)` / `credentials: "omit"`
@@ -60,12 +61,6 @@ const CONTEXTS = [
     cond: { domainType: "thirdParty", resourceTypes: ["main_frame"], requestMethods: ["get"] },
     allow: (ss) => ss !== "strict",
     bonus: 1,
-  },
-  {
-    name: "cross-nav-other",
-    cond: { domainType: "thirdParty", resourceTypes: ["main_frame"], excludedRequestMethods: ["get"] },
-    allow: (ss) => ss === "no_restriction",
-    bonus: 0,
   },
 ];
 
