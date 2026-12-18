@@ -32,3 +32,25 @@ jobs:
           npm i --no-save puppeteer-core
           # the test site listens on port 443
           sudo env "PATH=$PATH" CHROME_PATH="${{ steps.chrome.outputs.path }}" npm run test:chrome
+
+  edge:
+    # Same end-to-end test in Microsoft Edge (latest stable), which runs the Chrome build.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        run: npm run build
+      - name: Install Microsoft Edge
+        run: |
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | sudo tee /usr/share/keyrings/microsoft-edge.gpg > /dev/null
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-edge.gpg] https://packages.microsoft.com/repos/edge stable main" | sudo tee /etc/apt/sources.list.d/microsoft-edge.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq microsoft-edge-stable
+          microsoft-edge --version
+      - name: End-to-end test in Edge
+        run: |
+          npm i --no-save puppeteer-core
+          sudo env "PATH=$PATH" CHROME_PATH="$(readlink -f "$(which microsoft-edge)")" npm run test:chrome
