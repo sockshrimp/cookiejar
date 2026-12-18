@@ -92,7 +92,11 @@ protection on top, and on browsers and platforms that lack it.
 - Chrome: sites also receive the encrypted `__cj__<name>` copies (a few
   hundred bytes each). They are ignored by the site and useless to anyone else.
 - Chrome: only **long-lived login tokens** are locked: Secure + HttpOnly
-  cookies with an expiry date and a value of 16+ characters. Session-only
+  cookies with an expiry date and a value of 16+ characters, and not
+  `SameSite=None`. `SameSite=None` cookies are meant to be sent cross-site
+  (sign-in frames, single sign-on such as Microsoft 365 / office.com), which
+  Chrome's extension API can't reproduce, so locking them broke those
+  sign-ins. Session-only
   cookies (often rewritten on every page, like GitHub's `_gh_sess`) and short
   flags are left alone, because putting values back by appending to the
   `Cookie` header would briefly send a constantly changing cookie twice, and

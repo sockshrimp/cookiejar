@@ -134,5 +134,7 @@ test("Chrome locks only long-lived login tokens", async () => {
   assert.ok(!isChromeLockable({ ...base, session: true, expirationDate: undefined }, st));
   assert.ok(!isChromeLockable({ ...base, value: "yes" }, st));
   assert.ok(!isChromeLockable({ ...base, secure: false }, st));
+  assert.ok(!isChromeLockable({ ...base, sameSite: "no_restriction" }, st));
+  assert.ok(isChromeLockable({ ...base, sameSite: "lax" }, st));
   assert.ok(!isChromeLockable(base, { volatile: ["x.com|s"] }));
 });

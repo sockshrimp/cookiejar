@@ -250,11 +250,15 @@ try {
   const { cookies } = await cdp.send("Storage.getCookies");
   // The jar holds only the vault copy (__cj__sid) with ciphertext; the
   // original slot is empty, so no plaintext is stored anywhere.
+  check("SameSite=None cookie left alone (used by cross-site sign-in)", () => {
+    assert.ok(!cookies.some((c) => c.name === "__cj__sso"));
+    assert.equal(cookies.find((c) => c.name === "sso")?.value, `${SECRET}-sso`);
+  });
   const sid = cookies.find((c) => c.name === "__cj__sid");
   console.log("jar sid =", sid?.value);
   check("cookie in the jar is encrypted", () => assert.match(sid.value, /^cl2\./));
   check("no plaintext copy left in the jar", () =>
-    assert.ok(!cookies.some((c) => c.value.includes(SECRET))));
+    assert.ok(!cookies.some((c) => c.name !== "sso" && c.value.includes(SECRET))));
   check("non-HttpOnly cookie left alone", () =>
     assert.equal(cookies.find((c) => c.name === "theme").value, "dark"));
 
