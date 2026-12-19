@@ -7,7 +7,7 @@ export const IS_FIREFOX = typeof globalThis.browser !== "undefined" &&
   typeof globalThis.browser.runtime?.getBrowserInfo === "function";
 
 // ---------- settings ----------
-const DEFAULTS = { enabled: true, excluded: [], devtoolsGuard: true, volatile: [] };
+const DEFAULTS = { enabled: true, excluded: [], devtoolsGuard: true, volatile: [], shared: [] };
 let settingsCache = null;
 
 export async function getSettings() {
@@ -74,12 +74,18 @@ export const slotKey = (c) => `${bareDomain(c.domain)}|${c.name}`;
  *    the third-party-cookie setting. Locking them broke such sign-ins.
  *  - not marked "volatile": a site that replaced a locked cookie soon after
  *    it was locked shows it rotates it, so CookieJar leaves it alone after.
+ *  - not marked "shared": a cookie that arrived on a request CookieJar can't
+ *    see. Chrome hides other extensions' requests (Bitwarden, Grammarly...)
+ *    and some of the browser's own from extensions, so CookieJar's rules
+ *    never reach those requests. Locking such a cookie would take it away
+ *    from the extension that needs it.
  */
 export function isChromeLockable(cookie, settings) {
   if (!cookie.secure || cookie.session || !cookie.expirationDate) return false;
   if (cookie.value.length < 16) return false;
   if (cookie.sameSite === "no_restriction") return false;
-  return !(settings.volatile || []).includes(slotKey(cookie));
+  const key = slotKey(cookie);
+  return !(settings.volatile || []).includes(key) && !(settings.shared || []).includes(key);
 }
 
 /**

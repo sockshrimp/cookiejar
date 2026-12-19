@@ -137,6 +137,13 @@ a request in that moment can show it in the Network panel.
   sites like GitHub reject that ("What‽ Your browser did something
   unexpected"). If a site replaces a locked cookie within 10 minutes of it
   being locked, CookieJar stops locking that cookie for that site.
+- Chrome: cookies that **other extensions** (Bitwarden, for example) get from
+  their own servers are never locked. Chrome hides other extensions' requests
+  from CookieJar, so it couldn't put such a cookie back on them, and the
+  other extension would stop working. CookieJar spots these cookies because
+  they arrive without a response it saw. A cookie it already locked from a
+  site you visited is let go the next time that extension's server sends a
+  new one.
 - Chrome: a new cookie is locked once its site has had no new requests for a
   second (at most 30 s later), so the switch never lands in the middle of a
   sign-in. Until then it stays in the jar as the site set it.
@@ -170,6 +177,7 @@ npm i --no-save puppeteer-core
 CHROME_PATH=/path/to/chrome npm run test:chrome   # real-browser end-to-end test
 CHROME_PATH=$(readlink -f "$(which microsoft-edge)") npm run test:chrome   # same test in Edge
 CHROME_PATH=/path/to/chrome xvfb-run -a npm run test:devtools          # DevTools guard (needs a display)
+CHROME_PATH=/path/to/chrome npm run test:extensions   # other extensions (Bitwarden etc.) keep their cookies
 ```
 
 The end-to-end test passes in Chrome for Testing 158 and Microsoft Edge 159

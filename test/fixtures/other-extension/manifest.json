@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Other extension (test fixture)",
+  "version": "1.0",
+  "description": "Stands in for an extension like Bitwarden that talks to its own server with cookies.",
+  "background": { "service_worker": "sw.js" },
+  "host_permissions": ["https://*/*"]
+}
