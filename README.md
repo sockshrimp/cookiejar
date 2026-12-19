@@ -1,250 +1,622 @@
 # CookieJar
 
-**Encrypts your login cookies so they only work in the browser that received them.**
-Free and open source (MIT). No accounts, no servers, no data collection.
+[![CI](https://github.com/sockshrimp/cookiejar/actions/workflows/ci.yml/badge.svg)](https://github.com/sockshrimp/cookiejar/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+**A browser extension that encrypts your login cookies, so a copy of your
+cookie store only works in the browser profile that received it.**
+
+Free and open source (MIT). No accounts, no servers, no telemetry, no
+dependencies in the shipped code. Firefox, Chrome, Edge and Brave.
 
 ![What a cookie thief gets with CookieJar installed](store/screenshots/2-how-it-works.png)
 
-Cookie theft ("pass-the-cookie") is one of the most common ways accounts get
-hijacked: info-stealer malware copies the browser's cookie database, and the
-attacker loads those cookies into their own browser to skip passwords and 2FA.
-CookieJar makes a copied cookie database far less useful: the session cookies
-inside it are ciphertext that only your browser profile can turn back into the
-real value.
+> [!IMPORTANT]
+> CookieJar is a defence-in-depth layer against commodity cookie theft. It is
+> **not** a hardware-backed guarantee, and it has **not** had an independent
+> security audit. Read [Threat model](#threat-model) and
+> [Known limitations](#known-limitations) before you rely on it. Reviews,
+> attacks and bug reports are very welcome: see [SECURITY.md](SECURITY.md).
 
-## How it works
+## Contents
+
+- [Why](#why)
+- [TL;DR for security people](#tldr-for-security-people)
+- [Threat model](#threat-model)
+- [Design](#design)
+  - [Cryptography](#cryptography)
+  - [Firefox backend](#firefox-backend)
+  - [Chrome, Edge and Brave backend](#chrome-edge-and-brave-backend)
+  - [Which cookies get locked](#which-cookies-get-locked)
+  - [Where the plaintext still exists](#where-the-plaintext-still-exists)
+- [How to check it's working](#how-to-check-its-working)
+- [Screen sharing, screenshots and DevTools](#screen-sharing-screenshots-and-devtools)
+- [Known limitations](#known-limitations)
+- [Compared with DBSC and App-Bound Encryption](#compared-with-dbsc-and-app-bound-encryption)
+- [Permissions, and why each one is needed](#permissions-and-why-each-one-is-needed)
+- [Privacy](#privacy)
+- [Build and install](#build-and-install)
+- [Tests](#tests)
+- [Project layout](#project-layout)
+- [Contributing and security reports](#contributing-and-security-reports)
+
+## Why
+
+Pass-the-cookie is one of the most common ways accounts are taken over today.
+Info-stealer malware (RedLine, Lumma, Vidar and friends) copies the browser's
+cookie database, and the attacker imports those cookies into their own
+browser. The site sees a valid session cookie, so passwords, passkeys and 2FA
+never come into it.
+
+CookieJar makes the session cookies inside that copied database useless on
+their own: they hold ciphertext under a key that lives in your browser
+profile, and that decrypts only for the exact cookie and site it was issued
+to. Websites don't need to change anything.
+
+## TL;DR for security people
+
+- **AES-256-GCM**, one key per browser profile, generated with WebCrypto as a
+  **non-extractable** `CryptoKey` and stored in the extension's IndexedDB.
+- Wire format: `cl2.` + base64url(`IV(12) ‖ ciphertext ‖ tag(16)`). A fresh
+  random 96-bit IV per encryption.
+- **AAD** = `"cl2" 0x00 <cookie name> 0x00 <scope>`, where scope encodes the
+  Secure flag, host-only vs `Domain=`, and the domain. A value can't be moved
+  to another cookie, another site, or from `https` to `http`.
+- **Firefox:** blocking `webRequest` encrypts `Set-Cookie` before the cookie is
+  stored and decrypts `Cookie` on the way out. Plaintext never enters the
+  cookie store.
+- **Chromium:** MV3 has no blocking `webRequest`, so the cookie is moved into
+  an encrypted companion cookie after it lands, and in-memory
+  `declarativeNetRequest` session rules append `name=value` to outgoing
+  requests. Plaintext sits in the cookie store for a few seconds, and lives
+  in browser memory for as long as the cookie is locked.
+- **Not covered:** malware that also takes the extension's IndexedDB (the key
+  is stored there unwrapped), memory scraping, session riding through your
+  running browser, and attackers on the server or network side. Details
+  below.
+- No network requests, no remote code, no runtime dependencies, about 1,800
+  lines of plain JavaScript. Read it in an afternoon: start with
+  [`src/crypto.js`](src/crypto.js).
+
+## Threat model
+
+### Assets
+
+The values of long-lived login cookies (session tokens, refresh tokens,
+"remember me" cookies). Anyone holding one can usually act as you on that
+site until it expires or is revoked.
+
+### Attackers, and what CookieJar does about each
+
+| Attacker | Example | Protected? | Why |
+|---|---|---|---|
+| Copies the cookie database and replays it on another machine | Commodity info-stealers that grab `Cookies` / `cookies.sqlite` | **Yes**, for the cookies CookieJar locks | The DB holds `cl2.` ciphertext. Without this profile's key it's noise, and the site sees a logged-out visitor. |
+| Exports cookies through the browser's own APIs | Cookie-export tools, CDP `Network.getAllCookies` / `Storage.getCookies`, another extension calling `cookies.getAll()` | **Yes** for locked cookies on Chromium; on Firefox they see `cl2.` values | The browser's cookie store only holds ciphertext. |
+| Backups, sync, support bundles, leaked profile folders | A profile folder in a cloud backup or a bug report | **Partly** | The cookie DB alone is useless. A **full** profile copy includes the key; see the next row. |
+| Copies the **whole profile**, including extension storage | Stealers that also take extension data (many already do, for crypto wallets), or a targeted attacker | **No** | The key is in the extension's IndexedDB, serialised unwrapped. "Non-extractable" only stops JavaScript from exporting it. Someone with the files can load them into a browser and use the key. |
+| Reads browser memory, or injects into the browser | Memory scrapers, debuggers, DLL injection | **No** | On Chromium the decrypted values sit in the DNR rules and the service worker's memory. On Firefox they exist briefly while a request is being sent. |
+| Rides your session through your own running browser | Malware driving the browser via CDP or UI automation, or a malicious extension with host access | **No** | Requests made from inside your browser get the real cookies, as they should. CookieJar stops cookies leaving the browser, not misuse of the browser itself. |
+| Malicious website | XSS on the site, or a hostile site you visit | **Same as without CookieJar** | Only HttpOnly cookies are locked, which page scripts can't read anyway. CookieJar never sends a cookie where the browser wouldn't (it errs towards sending less). |
+| Related-domain attacker plants cookies | `evil.example.com` sets a `Domain=example.com` cookie | **Yes** (can't get plaintext) | A planted value only decrypts if it is real ciphertext made by your key for that exact name and scope. See the replay note under [Cryptography](#cryptography). |
+| Network attacker | Wi-Fi MITM | **Out of scope** | Use HTTPS (Chromium locks only Secure cookies, and Secure binding stops a value planted over `http` from unlocking a Secure cookie). |
+| Server-side compromise or token leak | Breach at the website | **Out of scope** | |
+| Someone at your unlocked computer | | **Out of scope** | |
+| Social engineering via DevTools ("share your screen and open the Network tab") | Support scams | **Mostly** | See [the DevTools guard](#screen-sharing-screenshots-and-devtools). The `Set-Cookie` response during sign-in is still visible. |
+
+**In short:** CookieJar turns "copy one SQLite file" into "find and copy the
+right extension's IndexedDB as well, then import both into a matching browser
+profile". That breaks today's commodity stealer tooling. It does not stop a
+stealer that is updated to target CookieJar, and it can't, without a key the
+operating system or hardware protects (see
+[DBSC](#compared-with-dbsc-and-app-bound-encryption)). Treat it as a speed
+bump with real value, not a wall.
+
+## Design
 
 ```
- website ──Set-Cookie: sid=abc──▶  CookieJar encrypts  ──▶  cookie jar / disk: sid=cl2.Xq9…
- website ◀──Cookie: sid=abc─────   CookieJar decrypts  ◀──  cookie jar:        sid=cl2.Xq9…
+                Firefox                                      Chromium (MV3)
+ site ──Set-Cookie: sid=abc──▶ webRequest (blocking)   site ──Set-Cookie: sid=abc──▶ cookie store (plaintext, briefly)
+                               encrypt                                                  │ site quiet for 5 s
+                                  ▼                                                     ▼
+                       cookie store: sid=cl2.Xq9…            cookie store: __cj__sid=cl2.Xq9…  (path /__cookiejar__/)
+                                  │                                                     │ decrypt once
+ site ◀──Cookie: sid=abc───── webRequest (blocking)   site ◀──Cookie: …; sid=abc──── DNR session rule (in memory):
+                               decrypt                                          append "sid=abc" to Cookie
 ```
 
-1. On first run the extension creates one random **AES-256-GCM key** for your
-   browser profile with WebCrypto. The key is *non-extractable*: no script,
-   including the extension itself, can export its raw bytes through the API.
-2. When a site sets an **HttpOnly** cookie (the kind used for login sessions),
-   CookieJar replaces the value with `cl2.<encrypted value>` before it is kept.
-3. When your browser sends that cookie back, CookieJar decrypts it, so the
-   website sees exactly what it set. Sites need no changes.
-4. A copied cookie only contains `cl2.…`. Loaded into another browser it is
-   sent as gibberish, and the site treats the visitor as logged out.
+### Cryptography
 
-Each value uses a fresh random IV. The cookie's name and scope (its domain,
-whether it is host-only, and its Secure flag) are authenticated data, so a
-value only decrypts for the same cookie on the same site. Values can't be
-swapped between cookies, a stolen value planted as a cookie on another site
-is never decrypted for that site, and any tampering is detected.
+Source: [`src/crypto.js`](src/crypto.js), [`src/cookies.js`](src/cookies.js).
 
-Only HttpOnly cookies are touched. Page JavaScript can't read those anyway, so
-encrypting them can't break a site's scripts.
+**Key.** On first use the extension runs
+`crypto.subtle.generateKey({name: "AES-GCM", length: 256}, false, ["encrypt", "decrypt"])`
+and stores the resulting `CryptoKey` in its own IndexedDB (database
+`cookiejar`, store `keys`, id `profile-key-v1`). It is never exported,
+derived from a password, synced, or sent anywhere. Removing the extension
+deletes it.
 
-### Firefox vs Chrome
+Be clear about what "non-extractable" means: no JavaScript, including
+CookieJar's own, can read the raw key bytes through WebCrypto. It does **not**
+mean the key is encrypted at rest. Browsers serialise a `CryptoKey` into
+IndexedDB with its key material, so it sits in the profile folder
+(Chromium: `IndexedDB/chrome-extension_<id>_0.indexeddb.leveldb`, Firefox:
+`storage/default/moz-extension+++<uuid>/idb`). Neither browser lets an
+extension store a key in the OS keychain or a TPM, which is why this is the
+main limit of the design.
 
-| | Firefox (`background-firefox.js`) | Chrome / Edge / Brave (`background-chrome.js`) |
+**Format.**
+
+```
+cl2.<base64url( IV[12] ‖ AES-GCM ciphertext[n] ‖ tag[16] )>
+length = 4 + ceil((28 + n) × 8 / 6)          n = UTF-8 length of the value
+```
+
+base64url without padding keeps the value inside the cookie-safe character
+set. The prefix is a version tag: values from v0.1 (`cl1.`, bound to the name
+only) are recognised but never decrypted, and are deleted on upgrade.
+
+**IV.** 96 bits from `crypto.getRandomValues` for every encryption. With
+random IVs the usual limit is about 2³² encryptions per key. A busy profile
+locks maybe a few thousand cookies a year, so this is many orders of
+magnitude away.
+
+**Associated data.** Each value is bound to its cookie with AES-GCM AAD:
+
+```
+AAD   = "cl2" ‖ 0x00 ‖ name ‖ 0x00 ‖ scope
+scope = ("s" | "n") ‖ ("=" | ".") ‖ lowercase(domain)
+          Secure?      host-only or Domain=
+e.g.    "s.example.com"        Domain=example.com; Secure
+        "s=www.example.com"    host-only, Secure
+```
+
+Cookie names can't contain NUL, so the encoding is unambiguous. Because of the
+binding:
+
+- a value can't be swapped onto a cookie with another name;
+- a stolen value planted as a cookie on the attacker's own site never
+  decrypts there (otherwise the extension would act as a decryption oracle
+  and hand the attacker the plaintext);
+- a value planted over plain `http` can never unlock a Secure cookie's
+  ciphertext;
+- any change to the ciphertext fails the tag check, and the cookie is dropped
+  instead of sent.
+
+On Firefox, a request to `https://a.b.example.com/` tries the scopes that URL
+can legitimately carry (`s=a.b.example.com`, `s.a.b.example.com`,
+`s.b.example.com`, `s.example.com`, `s.com`, then the `n` versions) and keeps
+the first that verifies. On Chromium the vault cookie is decrypted with its
+own scope when the rules are built.
+
+**No freshness.** The binding doesn't include a timestamp or counter, so an
+attacker who already has an *older* ciphertext of the same cookie and can
+write cookies for that scope could plant it back (a rollback to an older
+session value). They can't learn the plaintext this way, and they would need
+the ciphertext from your machine in the first place, so we consider this low
+risk. It is listed for completeness.
+
+**No key rotation.** One key lives for the life of the install. Rotation would
+add little: a cookie only stays locked until it expires or the site replaces
+it.
+
+### Firefox backend
+
+Source: [`src/background-firefox.js`](src/background-firefox.js).
+
+Firefox still supports blocking `webRequest` under MV3, so this backend is
+short and strict:
+
+- `onHeadersReceived` (blocking): every HttpOnly, non-partitioned
+  `Set-Cookie` value is replaced with its ciphertext **before** Firefox
+  stores it. Plaintext never reaches the cookie store or `cookies.sqlite`.
+- `onBeforeSendHeaders` (blocking): `cl2.` values in the `Cookie` header are
+  decrypted against the request URL's scopes. Values that don't verify are
+  removed from the header.
+- Decryption runs even while protection is paused or a site is excluded, so
+  cookies locked earlier keep working.
+
+### Chrome, Edge and Brave backend
+
+Source: [`src/background-chrome.js`](src/background-chrome.js).
+
+Chromium's MV3 reserves blocking `webRequest` for enterprise-installed
+extensions, so CookieJar can't rewrite headers on the fly. It works in two
+halves instead.
+
+**1. The vault (storage side).** When a cookie that should be locked lands in
+the cookie store (`cookies.onChanged`), CookieJar waits until the site has
+been quiet, then:
+
+1. writes a companion cookie `__cj__<name>` with the ciphertext, the same
+   domain, expiry, SameSite and flags, at path `/__cookiejar__<original path>`.
+   No page requests that path, so the browser never sends the ciphertext to
+   the site (sending it doubled the header size and triggered
+   "400 Request Header Too Large" on some servers);
+2. installs the rules that add the real value (step 2 below);
+3. deletes the original, in the same tick as the rules go live.
+
+At worst a request in between carries the value twice, never zero times. Each
+cookie has its own lock mutex, so start-up and install passes can't race.
+
+**Why wait for quiet:** sign-in flows set cookies and then navigate on their
+own a second or two later (GitHub Mobile 2FA, for example). A lock landing in
+the middle sent a duplicated cookie, and GitHub rejects that ("What‽ Your
+browser did something unexpected"). So a new cookie is locked after 5 s with
+no new request to its site, 1.5 s after the first minute, and unconditionally
+after 10 minutes. Requests that stay open longer than 10 s (long polling,
+streams) don't count as activity.
+
+**2. The rules (network side).** For each locked cookie CookieJar adds
+`declarativeNetRequest` **session** rules with
+`modifyHeaders → requestHeaders → cookie → append "name=value"`. Session rules
+are held in memory, never written to disk, and rebuilt from the vault when the
+service worker starts. Each rule matches:
+
+- a regex for the cookie's domain (host-only or with subdomains), path
+  (on `/` boundaries), `https` and `wss`, any port;
+- `requestDomains` = the cookie's domain;
+- one of two SameSite contexts, erring towards sending *less* than the
+  browser would:
+
+| Context | DNR condition | Cookies |
 |---|---|---|
-| Encrypt incoming | Rewrites `Set-Cookie` with blocking `webRequest`, before the cookie is stored. Plaintext never reaches the jar. | Chrome MV3 forbids blocking `webRequest`, so once the site has been quiet for 5 seconds the cookie is moved into an encrypted companion cookie, `__cj__<name>`, and the original is deleted. Chrome writes cookies to disk on a timer (about every 30 s), so the plaintext very rarely reaches disk. |
-| Decrypt outgoing | Rewrites the `Cookie` header with blocking `webRequest`. | In-memory `declarativeNetRequest` **session rules** *append* `name=<real value>` for each locked cookie, per site, path and SameSite context. The browser's own cookies are never replaced, so cookies a site has only just set (login redirects) always go out fresh. Rules are never written to disk, are rebuilt at each start, and are removed (fail closed) if they can't be rebuilt. |
-| Cookies covered | HttpOnly | HttpOnly **and** Secure (HTTPS sites) |
+| same-site | `domainType: firstParty` and `topDomains: [site]` | Lax and Strict |
+| cross-site top-level GET navigation | `domainType: thirdParty`, `main_frame`, `GET` | Lax only |
+| any other cross-site request | no rule | none |
 
-## What it protects against, honestly
+Appending, rather than replacing the whole `Cookie` header, matters: the
+browser's own cookies always go out as they are. When a site rotates a cookie
+and redirects in one response (every login flow), the new value is already in
+the cookie store and is sent, even before CookieJar catches up. An earlier
+design that replaced the header with a snapshot sent stale cookies and broke
+GitHub's sign-in.
 
-**Helps against**
-- Info-stealers and scripts that copy the cookie database (`Cookies` SQLite
-  file, `cookies.sqlite`) and replay it elsewhere.
-- Cookies exported through browser-debugging or sync tools that read the jar.
-- Accidental leaks of cookie files in backups, bug reports or shared profiles.
+**Keeping the rules honest.**
 
-**Does not fully protect against**
-- Malware that runs as you and targets CookieJar specifically. The key is
-  stored in the extension's IndexedDB in your profile folder. "Non-extractable"
-  stops the API from exporting it, but an attacker who copies the *whole*
-  profile, or reads browser memory, can still get it. CookieJar raises the bar
-  for commodity stealers; it is not a hardware-backed guarantee.
-- Theft on the network or on the website's side (use HTTPS; the site must
-  protect its own sessions).
-- Malicious extensions with cookie permissions, or someone using your unlocked
-  computer directly.
+- *Fail closed.* If the rules can't be rebuilt, all of them are removed. You
+  may look signed out, but no stale or wrong value is sent.
+- *Rotation and logout.* A non-blocking `onHeadersReceived` observer drops a
+  cookie's rule the moment a `Set-Cookie` for it arrives, and deletes the vault
+  copy on deletion (deleting a cookie that only exists in the vault fires no
+  `cookies.onChanged`). If the browser then rejects the new cookie, the rules
+  are rebuilt after 2 s.
+- *Expiry.* A timer and an alarm rebuild the rules when the next locked
+  cookie expires, since Chromium doesn't always report expiry.
+- *Sliding sessions.* A site renewing the same value with a new expiry is
+  unlocked at once (so it isn't sent twice) and locked again when quiet.
+- *Volatile cookies.* A cookie replaced with a new value twice within 10
+  minutes of being locked is one the site keeps rotating. CookieJar stops
+  locking it for that site.
+- *Self-check.* An observer (`onSendHeaders`) compares each request's final
+  `Cookie` header with the locked cookies that apply to its URL. If the
+  request carries the site's other SameSite cookies (so Chromium treated it as
+  same-site and credentialed) but not a locked one, the rules missed a case.
+  After two misses that cookie is released for good. Fail open, but only
+  where CookieJar can see it is in the way.
+- *Other extensions.* Chromium hides other extensions' requests from
+  `webRequest` and DNR. An HttpOnly cookie that appears without a matching
+  `Set-Cookie` CookieJar saw (by name, host and value, within 15 s) must have
+  come from such a request (Bitwarden, for example), so it's never locked.
+  Otherwise the other extension would lose its cookie.
+- *Restarts.* Session rules die with the browser. Tabs restored at launch can
+  load before the rules are back, so once they are, tabs showing a site with
+  a locked cookie are reloaded once (not after an install or update of
+  CookieJar itself).
+- *Rule cap.* Chromium caps session and regex rules. Cookies past the cap
+  (about 500 locked cookies) are left unlocked rather than making the whole
+  update fail.
 
-**The real fix is server-side binding.** Google's
-[Device Bound Session Credentials (DBSC)](https://blog.google/security/protecting-cookies-with-device-bound-session-credentials/)
-ties a session to a key in your device's TPM, and the website checks it. It
-needs each website to support it. CookieJar works today, on every site, with no
-website changes, and is a useful layer until DBSC is everywhere. Chrome on
-Windows also has App-Bound Encryption for its cookie file; CookieJar adds
-protection on top, and on browsers and platforms that lack it.
+### Which cookies get locked
 
-## Screen sharing and screenshots
+| Condition | Firefox | Chromium |
+|---|---|---|
+| HttpOnly | required | required |
+| Not partitioned (CHIPS) | required | required |
+| Not in a private/incognito window | required | required |
+| Still fits the 4 KB cookie limit once encrypted | required | required |
+| Site not on your "Don't protect this site" list | required | required |
+| Secure | – | required |
+| Persistent (has an expiry; not a session cookie) | – | required |
+| Value of 16+ characters | – | required |
+| Not `SameSite=None` | – | required |
+| Not marked volatile, or as used by another extension | – | required |
+
+Only HttpOnly cookies are touched because page JavaScript can't read them, so
+encrypting them can't break a site's scripts. The extra Chromium rules exist
+because appending to the header can't reproduce every case Firefox's
+rewriting can (see [Known limitations](#known-limitations)). Chromium
+therefore protects fewer cookies than Firefox. In practice the
+long-lived "stay signed in" tokens that stealers want most are usually
+Secure, HttpOnly, persistent and Lax, so they are covered.
+
+### Where the plaintext still exists
+
+| Location | Firefox | Chromium |
+|---|---|---|
+| Cookie store on disk | never | only if the browser flushes during the few seconds before locking (Chromium writes cookies to disk on a timer, roughly every 30 s). The value is then protected by Chromium's own OS-level cookie encryption, and SQLite may keep a deleted row in free pages until they are reused. |
+| Cookie store in memory | never | from arrival until locked (normally 5 s after the site goes quiet) |
+| Extension memory | while a request is being processed | for as long as the cookie is locked: in DNR rules and the service worker |
+| Outgoing requests | yes, to the site (that's the point) | yes, to the site |
+| CookieJar's storage (`storage.local`) | never: only settings and lists of `domain|cookie name` | same |
+| Logs, popup | never | never |
+
+## How to check it's working
+
+The popup shows how many cookies are locked in total and on the current site.
+To see it for yourself:
+
+### Firefox
+
+1. Sign in to a site.
+2. DevTools → **Storage** → **Cookies**. Login cookies keep their names, and
+   their values start with `cl2.`.
+
+### Chrome, Edge, Brave
+
+Locked cookies **disappear** from DevTools → Application → Cookies. That is
+expected: the original is deleted and the encrypted copy lives at the path
+`/__cookiejar__/`, and DevTools only lists cookies for the paths of the page
+you're on. To see the copies:
+
+1. Sign in to a site, wait about 10 seconds, then open
+   `https://<that site>/__cookiejar__/` in a new tab. The page itself will be
+   a 404; that's fine.
+2. DevTools → **Application** → **Cookies**. The `__cj__<name>` cookies are
+   listed, with `cl2.` values. (A cookie whose original path wasn't `/` lives
+   at `/__cookiejar__<path>`, so open that path instead.)
+3. The original `<name>` cookie is gone from the list, yet the site still
+   treats you as signed in. That is the DNR rule adding it to requests.
+
+Or from the extension's own console: `chrome://extensions` → CookieJar →
+*Inspect views: service worker* → Console:
+
+```js
+// Lists locked cookies: domain, name and the first characters of the ciphertext.
+(await chrome.cookies.getAll({}))
+  .filter((c) => c.name.startsWith("__cj__"))
+  .map((c) => [c.domain, c.name.slice(6), c.value.slice(0, 12) + "…"])
+```
+
+This only reads names and ciphertext. As a rule, never paste code someone
+sends you into a console; this snippet is here so you can read it first.
+
+### Replay test (what a thief gets)
+
+1. Copy a `__cj__<name>` value from step 2 above (Firefox: the `cl2.` value).
+2. Send it to the site from outside the browser:
+
+   ```bash
+   curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' \
+     -H 'Cookie: <name>=cl2.…' https://<site>/<a page that needs login>
+   ```
+
+3. You get the login page or a redirect to it. The same cookie in a second
+   browser profile (with or without CookieJar) behaves the same way: only
+   the profile that holds the key can turn it back into a session.
+
+CI runs an automated version of this on every push ("stolen cookie is useless
+elsewhere" in [`test/chrome-e2e.mjs`](test/chrome-e2e.mjs)).
+
+## Screen sharing, screenshots and DevTools
 
 Scammers ask people to open DevTools and share their screen, or to send a
-screenshot or HAR file. A login cookie is a password-equivalent string, and
-the Network panel shows the `Cookie` header your browser really sent. Where can
-a real value show up on screen, and what CookieJar does about it:
+screenshot or a HAR file. A login cookie works like a password, and the
+Network panel shows the `Cookie` header your browser really sent.
 
 | Place | Without CookieJar | With CookieJar |
 |---|---|---|
-| DevTools → Application → Cookies | real value | only `__cj__…` / `cl2.` ciphertext |
+| DevTools → Application/Storage → Cookies | real value | ciphertext only (Chromium: locked cookies aren't listed, see above) |
 | `document.cookie`, console | hidden (HttpOnly) | hidden (HttpOnly) |
-| DevTools → Network → request `Cookie` header, HAR export | real value | **nothing**: while DevTools is open on a tab, CookieJar keeps real values out of that tab's requests (DevTools guard) |
-| DevTools → Network → response `Set-Cookie` while you sign in | real value | **still visible**: the site sends it, and Chrome doesn't let extensions change it. Don't sign in with DevTools open while sharing. |
+| DevTools → Network → request `Cookie` header, HAR export | real value | **nothing**: while DevTools is open on a tab, real values are kept out of that tab's requests |
+| DevTools → Network → response `Set-Cookie` while you sign in | real value | **still visible**: the site sends it and Chromium doesn't let extensions change it. Don't sign in with DevTools open while sharing. |
 | The CookieJar popup, logs | – | never shows or logs values |
-| Inspecting CookieJar's own service worker | – | its in-memory rules contain real values. Never run commands someone sends you in any DevTools console. |
+| CookieJar's own service worker console | – | its in-memory rules contain real values. Never run commands someone sends you there. |
 
-**DevTools guard** (on by default, *More → Hide login cookies from DevTools*):
-CookieJar's DevTools page tells it which tab is being inspected. While DevTools
-is open, that tab's requests carry no real login values, so the Network panel,
-screenshots, screen shares and HAR exports only ever contain ciphertext. The
-site in that tab acts as if you're signed out until you close DevTools and
-reload. If the site hands out a new anonymous session meanwhile, CookieJar
-keeps your real one (signing in or out *inside* that tab doesn't stick either).
-A "CookieJar" panel in DevTools explains this. Turn the guard off to debug a
-signed-in session, and don't share your screen while it is off.
+**DevTools guard** (on by default; *Settings → Hide login cookies from
+DevTools*): CookieJar's DevTools page tells it which tab is being inspected.
+While DevTools is open, that tab's requests carry no real login values
+(Chromium: `excludedTabIds` on the rules; Firefox: the values are removed from
+the header). The site in that tab acts as if you're signed out until you
+close DevTools and reload. If it hands out a new anonymous session in the
+meantime, CookieJar keeps your real one. A "CookieJar" panel in DevTools
+explains this. Turn the guard off to debug a signed-in session, and don't
+share your screen while it's off.
 
-The guard needs about a second to switch on after DevTools opens (its
-DevTools page has to load); a request sent in that first second can still
-show a real value. Open DevTools before you start sharing, not while.
-
-In Chrome there is also a moment, right after a site sets a new login cookie
-and before CookieJar locks it, when the browser itself sends the new value;
-a request in that moment can show it in the Network panel.
+The guard takes about a second to switch on after DevTools opens (its
+DevTools page has to load), so open DevTools before you start sharing, not
+while. On Chromium, there's also the short window after a site sets a new
+login cookie and before it's locked, when the browser sends the value
+itself.
 
 ## Known limitations
 
-- **Uninstalling without unlocking logs you out** of sites, because the jar
-  still holds encrypted values. Use *More → Unlock everything and pause* first.
-- Chrome: SameSite is emulated with the rule's first-party / third-party
-  context and the top-level site, and errs towards sending less. Protected
-  cookies are **not** decrypted for cross-site requests other than top-level
-  navigations (third-party iframes, cross-site `fetch()`), because the rules
-  can't see a request's credentials mode or your third-party-cookie setting.
-  Logins embedded in another site may need *Don't protect this site*.
-- Chrome: same-site requests get protected cookies even when the page asked
-  for none (`fetch(url, {credentials: "omit"})` from a sibling subdomain).
-- Chrome: **self-check.** If a request carries a site's other SameSite
-  cookies but not a locked cookie that applies to it just as much, CookieJar's
-  rules missed a case (for example a page and API on different subdomains
-  with only host-only cookies). After two such misses CookieJar puts that
-  cookie back in the jar and stops locking it, rather than leave you signed
-  out there.
-- Chrome: the encrypted `__cj__<name>` copies are stored under the path
-  `/__cookiejar__/`, which no page requests, so they aren't sent to sites.
-- Chrome: cookies too big to stay under the browser's 4 KB limit once
-  encrypted (chunked ASP.NET / NextAuth sessions, large JWTs) are left alone.
-- Chrome: the browser caps extension rules (about 500 locked cookies). Cookies
-  past the cap are left unlocked rather than dropped.
-- Chrome: after a browser restart, tabs that loaded a protected site before
-  CookieJar's rules were back are reloaded once.
-- Chrome: only **long-lived login tokens** are locked: Secure + HttpOnly
-  cookies with an expiry date and a value of 16+ characters, and not
-  `SameSite=None`. `SameSite=None` cookies are meant to be sent cross-site
-  (sign-in frames, single sign-on such as Microsoft 365 / office.com), which
-  Chrome's extension API can't reproduce, so locking them broke those
-  sign-ins. Session-only
-  cookies (often rewritten on every page, like GitHub's `_gh_sess`) and short
-  flags are left alone, because putting values back by appending to the
-  `Cookie` header would briefly send a constantly changing cookie twice, and
-  sites like GitHub reject that ("What‽ Your browser did something
-  unexpected"). If a site replaces a locked cookie with a new value twice
-  within 10 minutes of locking it, CookieJar stops locking that cookie for
-  that site. A site that only renews a cookie's expiry, or one new value
-  (signing in again), is locked again as usual.
-- Chrome: cookies that **other extensions** (Bitwarden, for example) get from
-  their own servers are never locked. Chrome hides other extensions' requests
-  from CookieJar, so it couldn't put such a cookie back on them, and the
-  other extension would stop working. CookieJar spots these cookies because
-  they arrive without a response it saw. A cookie it already locked from a
-  site you visited is let go the next time that extension's server sends a
-  new one. An extension that only *reads* a site's login cookie without its
-  server ever setting one (some web clippers and sidebars that embed a site)
-  can't be detected; use *Don't protect this site* for that site. The same
-  goes for checks the browser itself makes with your cookies, such as
-  Chrome's own Google-account sign-in check.
-- Chrome: a new cookie is locked once its site has had no new requests for 5
-  seconds (1.5 s after the first minute, at the latest after 10 minutes), so
-  the switch never lands in the middle of a sign-in. Until then it stays in
-  the jar as the site set it.
-- Chrome: SameSite=Strict cookies are added on same-site requests but not on
-  typed URLs, bookmarks or reloads, which the rules can't tell apart from
-  cross-site links. Sites still see their Lax session cookie there.
-- Partitioned (CHIPS) cookies and private/incognito windows are skipped.
-- If a site misbehaves, open the popup and choose *Don't protect this site*.
-  Its cookies are restored to normal, including cookies it gets from its
-  parent domain (excluding `www.example.com` also releases `Domain=example.com`
-  cookies it receives).
+**Design limits**
 
-## Install for development
+- **The key is on disk, in the profile.** See [Threat model](#threat-model).
+  A stealer that copies the extension's IndexedDB as well as the cookie DB
+  defeats CookieJar.
+- **Memory.** On Chromium decrypted values live in memory for as long as a
+  cookie is locked.
+- **Uninstalling without unlocking logs you out**, because the key goes with
+  the extension and the cookie store still holds ciphertext. Use
+  *Unlock everything and pause* first.
+- **Extensions that only read cookies.** An extension that reads a site's
+  login cookie through the `cookies` API, without its own server ever setting
+  one (some web clippers, sidebars that embed a site), sees the ciphertext
+  and can't be detected. Use *Don't protect this site* for that site.
+- **The browser's own checks.** Requests the browser makes with your cookies
+  outside any tab, such as Chrome's Google-account sign-in check, don't pass
+  through extension rules. If the browser keeps saying you're signed out of
+  your Google account, use *Don't protect this site* on `google.com`.
+
+**Chromium only** (Firefox rewrites headers directly and has none of these)
+
+- **`SameSite=None` cookies aren't locked.** They exist to be sent cross-site
+  (sign-in frames, single sign-on such as Microsoft 365's
+  `login.microsoftonline.com` ↔ `office.com`), and DNR can't see a request's
+  credentials mode or your third-party-cookie setting. Locking them broke
+  those sign-ins. Some important session cookies (Microsoft's `ESTSAUTH*`, for
+  example) are therefore unprotected.
+- **Session-only and short cookies aren't locked.** Cookies without an expiry
+  are often rewritten on every response (GitHub's `_gh_sess`). Appending to
+  the header would briefly send a constantly changing cookie twice, and sites
+  like GitHub reject that.
+- **Protected cookies aren't added to cross-site subresource requests**
+  (third-party iframes, cross-site `fetch()` with credentials). Logins
+  embedded in another site may need *Don't protect this site*.
+- **Same-site requests with `credentials: "omit"` still get locked cookies.**
+  A `fetch(url, {credentials: "omit"})` to a same-site sibling origin
+  receives them, because DNR can't see the credentials mode. The browser
+  would have sent none.
+- **SameSite=Strict cookies aren't added on typed URLs, bookmarks or
+  reloads,** which DNR can't tell apart from cross-site links. Sites still
+  see their Lax session cookie there.
+- **The plaintext window.** A new cookie stays in the cookie store as the
+  site set it until the site has been quiet (5 s, at most 10 minutes).
+- **Rotation followed by an immediate redirect** can send the new value and
+  then the old one in the same header for one request. Servers that take the
+  first occurrence (almost all) are unaffected.
+- **Cookies over about 3 KB** (chunked ASP.NET or NextAuth sessions, large
+  JWTs) are left alone, because encryption would take them past the browser's
+  4 KB limit.
+- **Rule cap:** about 500 locked cookies; the rest are left unlocked.
+- **After a browser restart,** tabs that loaded a protected site before the
+  rules were back are reloaded once.
+
+**Everywhere**
+
+- Partitioned (CHIPS) cookies and private/incognito windows are skipped.
+- If a site misbehaves, choose *Don't protect this site* in the popup. Its
+  cookies are restored, including ones it receives from its parent domain
+  (excluding `www.example.com` also releases `Domain=example.com` cookies).
+
+## Compared with DBSC and App-Bound Encryption
+
+**[Device Bound Session Credentials (DBSC)](https://github.com/w3c/webappsec-dbsc)**
+is the real fix: the browser proves possession of a TPM-backed key, and the
+website checks the proof, so a stolen cookie is useless even with full disk
+access. It needs every site to adopt it. CookieJar works today, on every
+site, with no server changes, but its key isn't hardware-protected.
+
+**Chrome's App-Bound Encryption** (Windows) encrypts the cookie DB with a key
+that only Chrome's elevated service will release to Chrome itself. It raises
+the bar for stealers that read the file, and stealers have shipped bypasses
+(injecting into Chrome, or using its debugging interface). CookieJar's layer
+sits on top: a stealer that defeats App-Bound Encryption still gets `cl2.`
+values for locked cookies. On macOS and Linux, and in browsers without
+App-Bound Encryption, CookieJar is the only per-profile layer above the OS
+keychain.
+
+| | CookieJar | App-Bound Encryption | DBSC |
+|---|---|---|---|
+| Needs site support | no | no | **yes** |
+| Key protected by OS/hardware | no | yes (OS service) | yes (TPM) |
+| Survives a full profile copy | no | depends | yes |
+| Works on macOS / Linux / Firefox | yes | no | Chromium, TPM-equipped devices |
+
+## Permissions, and why each one is needed
+
+| Permission | Browser | Used for |
+|---|---|---|
+| `<all_urls>` host access | both | seeing and protecting login cookies on any site |
+| `cookies` | both | reading the cookie store, writing vault copies, unlocking |
+| `webRequest` | both | Firefox: rewriting headers. Chromium: observing `Set-Cookie`, site activity and the self-check (no blocking) |
+| `webRequestBlocking` | Firefox | encrypting and decrypting in the header path |
+| `declarativeNetRequestWithHostAccess` | Chromium | the session rules that put real values back |
+| `storage` | both | settings, the excluded-site list, and lists of cookies not to lock |
+| `alarms` | Chromium | rebuilding rules when a locked cookie expires |
+| `tabs` | both | the current site in the popup; reloading tabs once after a restart |
+| `devtools_page` | both | the DevTools guard |
+| `incognito: not_allowed` | both | never runs in private windows |
+
+No `scripting`, no content scripts, no remote code, no `externally_connectable`.
+The extension makes no network requests of its own.
+
+## Privacy
+
+Everything happens on your device. No accounts, analytics, telemetry or
+servers. The only things stored are the key, your settings, and lists of
+`domain|cookie name` pairs (never values). See [PRIVACY.md](PRIVACY.md).
+
+## Build and install
+
+Needs only `bash` and `zip`; nothing is downloaded to build. (Tests need Node 20+.)
 
 ```bash
-npm run build            # creates dist/chrome, dist/firefox and store zips
+npm run build      # dist/chrome, dist/firefox, dist/cookiejar-{chrome,firefox}.zip
 ```
 
-- **Chrome / Brave (141+):** `chrome://extensions` → Developer mode → *Load unpacked* → `dist/chrome`
-- **Microsoft Edge (141+):** `edge://extensions` → Developer mode → *Load unpacked* → `dist/chrome`.
-  Edge uses the same package as Chrome.
-- **Firefox (142+):** `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on* → `dist/firefox/manifest.json`
+- **Chrome / Brave (141+):** `chrome://extensions` → Developer mode →
+  *Load unpacked* → `dist/chrome`
+- **Microsoft Edge (141+):** `edge://extensions` → Developer mode →
+  *Load unpacked* → `dist/chrome` (same package as Chrome)
+- **Firefox (142+):** `about:debugging#/runtime/this-firefox` →
+  *Load Temporary Add-on* → `dist/firefox/manifest.json`
+
+`build.sh` only copies `src/` and the right manifest; there is no bundler or
+minifier, so what you load is the source you read. To check a store build,
+unzip it and diff it against `src/`.
 
 ## Tests
 
-CI runs all of these on every push and pull request
-(`.github/workflows/ci.yml`). Pushing a tag like `v0.1.0` builds the store zips
-and attaches them to a GitHub Release.
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs everything
+below on every push and pull request, in Chrome for Testing and in Microsoft
+Edge stable. Pushing a `v*` tag builds the zips and attaches them to a GitHub
+Release.
 
 ```bash
-npm test                                   # crypto + parsing unit tests (Node 20+)
+npm test                                             # crypto + parsing unit tests
 npm i --no-save puppeteer-core
-CHROME_PATH=/path/to/chrome npm run test:chrome   # real-browser end-to-end test
-CHROME_PATH=$(readlink -f "$(which microsoft-edge)") npm run test:chrome   # same test in Edge
-CHROME_PATH=/path/to/chrome xvfb-run -a npm run test:devtools          # DevTools guard (needs a display)
-CHROME_PATH=/path/to/chrome npm run test:extensions   # other extensions (Bitwarden etc.) keep their cookies
+CHROME_PATH=/path/to/chrome npm run test:chrome      # end-to-end (binds port 443)
+CHROME_PATH=/path/to/chrome xvfb-run -a npm run test:devtools   # DevTools guard
+CHROME_PATH=/path/to/chrome npm run test:extensions  # other extensions keep their cookies
+CHROME_PATH=/path/to/chrome npm run test:flaws       # logic-flaw regressions
 ```
 
-The end-to-end test passes in Chrome for Testing 158 and Microsoft Edge 159
-(Linux). Edge needs no separate code: it runs the Chrome build, and every API
-CookieJar uses (`cookies`, `alarms`, `declarativeNetRequest` session rules
-including `topDomains`) is part of the Chromium version Edge ships.
+The end-to-end tests run a real local HTTPS site and check, among other
+things:
 
-The end-to-end test runs a local HTTPS site and checks that the stored cookie
-is encrypted, the site still receives the real value (page loads, subdomains,
-`fetch()`, same-site and cross-site navigations), SameSite=Lax is respected
-cross-site and inside cross-site iframes, cookie paths match on `/`
-boundaries, expired cookies stop being sent, rotation and logout work,
-sessions survive a browser restart, and a copied cookie is useless in another
-browser. It also runs attacks: a stolen value planted on another site must
-not be decrypted there, and a non-credentialed cross-site `fetch()` to a
-`Access-Control-Allow-Origin: *` endpoint must not carry cookies. It needs to
-bind port 443.
-Store screenshots are regenerated with `scripts/screenshots.mjs`, and the icons (drawn as SVG in
-`src/icons/`) with `scripts/make-icons.mjs`. Both need `puppeteer-core` and `CHROME_PATH`.
+- the stored cookie is ciphertext and the site still receives the real value
+  (page loads, subdomains, `fetch()`, same-site and cross-site navigations,
+  WebSockets, non-default ports);
+- SameSite=Lax is respected cross-site and inside cross-site iframes; paths
+  match on `/` boundaries; expired cookies stop being sent;
+- rotation, sliding renewal and logout work; sessions survive a browser
+  restart;
+- **attacks:** a stolen value planted on another site is not decrypted there;
+  a non-credentialed cross-site `fetch()` to an
+  `Access-Control-Allow-Origin: *` endpoint carries no cookies; a copied
+  cookie is useless in another browser;
+- the DevTools guard keeps real values out of an inspected tab's requests;
+- cookies set by another extension's own requests are left alone.
 
-## Publishing (free)
-
-- Chrome Web Store: one-time $5 developer fee, upload `dist/cookiejar-chrome.zip`.
-- Firefox Add-ons (AMO): free. Upload `dist/cookiejar-firefox.zip`; AMO also
-  asks for a source zip (`git archive -o source.zip HEAD`).
-- Microsoft Edge Add-ons: free. Register at
-  [Partner Center](https://partner.microsoft.com/dashboard/microsoftedge/overview),
-  choose *Create new extension* and upload `dist/cookiejar-chrome.zip`
-  (the Chrome build works unchanged). Use the Edge notes in
-  [`store/listing.md`](store/listing.md).
-
-All stores will ask why you need `<all_urls>` and `cookies`: the extension
-must see cookies on every site to protect them. All processing is local.
-
-Listing text and the privacy policy are in [`store/listing.md`](store/listing.md)
-and [`PRIVACY.md`](PRIVACY.md).
+There is no automated Firefox end-to-end test yet; contributions welcome.
 
 ## Project layout
 
 ```
-src/crypto.js              key creation/storage, encrypt/decrypt
-src/cookies.js             Set-Cookie / Cookie header parsing
-src/common.js              settings, lock/unlock existing cookies, popup messages
+src/crypto.js              key creation and storage, encrypt/decrypt, wire format
+src/cookies.js             Set-Cookie / Cookie parsing, scopes, domain and path matching
+src/common.js              settings, lock rules, vault naming, popup messages, DevTools guard
 src/background-firefox.js  Firefox backend (blocking webRequest)
-src/background-chrome.js   Chrome backend (encrypted __cj__ vault cookies + DNR append rules)
+src/background-chrome.js   Chromium backend (vault cookies + DNR append rules)
 src/popup.*                toolbar popup
-src/devtools*.{html,js}     DevTools guard: hides real cookie values while DevTools is open
+src/devtools*              DevTools guard page and panel
 manifests/                 per-browser manifest.json
-test/                      unit + Chrome end-to-end tests
+test/                      unit tests and Chromium end-to-end tests
+store/                     store listing text and screenshots
 ```
+
+## Contributing and security reports
+
+- Found a way to get a plaintext value out of what CookieJar stores, to make
+  it send a cookie where the browser wouldn't, or a crypto mistake? Please
+  report it privately: **Security → Report a vulnerability**. See
+  [SECURITY.md](SECURITY.md).
+- A site broke? Open an issue with the *Site broken* template.
+- Code: see [CONTRIBUTING.md](CONTRIBUTING.md). The one rule that matters most
+  is to keep this README's threat model and limitations accurate when
+  behaviour changes.
 
 ## License
 

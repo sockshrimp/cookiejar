@@ -21,8 +21,24 @@ reproduce. We aim to reply within a week.
   (wrong site, wrong SameSite context, HTTP instead of HTTPS).
 - Crypto mistakes (IV reuse, missing authentication, weak key generation).
 
-## Known and accepted (see README "What it protects against")
+## Known and accepted
 
-- Malware running as the user that copies the whole browser profile, including
-  the extension's IndexedDB, or reads browser memory.
-- Malicious extensions with cookie permissions.
+These are documented in the README's
+[Threat model](README.md#threat-model) and
+[Known limitations](README.md#known-limitations), and are not treated as
+vulnerabilities unless you find a cheaper way to do them than described there:
+
+- Malware running as the user that copies the whole browser profile,
+  including the extension's IndexedDB (where the key is stored), or reads
+  browser memory.
+- Session riding through the user's running browser (CDP, UI automation).
+- Malicious extensions with cookie or host permissions.
+- The Chromium-only gaps listed in the README (`SameSite=None` and
+  session-only cookies aren't locked, the plaintext window before locking,
+  `credentials: "omit"` on same-site requests, and so on).
+- Rollback of a cookie to an older ciphertext by someone who already holds
+  that ciphertext and can write cookies for its scope.
+
+## Supported versions
+
+Only the latest release gets fixes.
