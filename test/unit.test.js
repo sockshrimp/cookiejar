@@ -138,3 +138,49 @@ test("Chrome locks only long-lived login tokens", async () => {
   assert.ok(isChromeLockable({ ...base, sameSite: "lax" }, st));
   assert.ok(!isChromeLockable(base, { volatile: ["x.com|s"] }));
 });
+
+// ---- v0.4.2 review fixes ----
+import { encryptedLength } from "../src/crypto.js";
+import { cookieUrlRegex, cookieExcluded, pathMatches, cookieAppliesToHost } from "../src/cookies.js";
+
+test("encryptedLength matches encryptValue's output", async () => {
+  setKeyForTesting(await newKey());
+  for (const n of [0, 1, 16, 100, 2900, 3500]) {
+    assert.equal((await encryptValue("a", "x".repeat(n), S)).length, encryptedLength(n));
+  }
+});
+
+test("rule regex: https and wss, any port, path boundary", () => {
+  const sub = new RegExp(cookieUrlRegex("ex.com", "/admin", false));
+  for (const u of ["https://ex.com/admin", "https://a.b.ex.com:8443/admin/x", "wss://ex.com/admin?x=1", "https://ex.com/admin#h"]) {
+    assert.ok(sub.test(u), u);
+  }
+  for (const u of ["https://ex.com/administrator", "http://ex.com/admin", "ws://ex.com/admin",
+    "https://evilex.com/admin", "https://ex.com.evil.net/admin", "https://ex.com:1@evil.net/admin"]) {
+    assert.ok(!sub.test(u), u);
+  }
+  const exact = new RegExp(cookieUrlRegex("ex.com", "/", true));
+  assert.ok(exact.test("https://ex.com:8123/"));
+  assert.ok(exact.test("wss://ex.com/socket"));
+  assert.ok(!exact.test("https://www.ex.com/"));
+});
+
+test("excluding a host also covers parent-domain cookies it receives", () => {
+  const ex = ["www.example.com"];
+  assert.ok(cookieExcluded({ domain: ".example.com", hostOnly: false }, ex)); // sent to www
+  assert.ok(cookieExcluded({ domain: "www.example.com", hostOnly: true }, ex));
+  assert.ok(cookieExcluded({ domain: "a.www.example.com", hostOnly: true }, ex));
+  assert.ok(!cookieExcluded({ domain: "example.com", hostOnly: true }, ex)); // not sent to www
+  assert.ok(!cookieExcluded({ domain: "mail.example.com", hostOnly: true }, ex));
+  assert.ok(!cookieExcluded({ domain: ".other.com", hostOnly: false }, ex));
+});
+
+test("cookie host and path matching", () => {
+  assert.ok(cookieAppliesToHost({ domain: ".ex.com", hostOnly: false }, "a.ex.com"));
+  assert.ok(!cookieAppliesToHost({ domain: "ex.com", hostOnly: true }, "a.ex.com"));
+  assert.ok(pathMatches("/admin", "/admin"));
+  assert.ok(pathMatches("/admin/x", "/admin"));
+  assert.ok(pathMatches("/admin/x", "/admin/"));
+  assert.ok(!pathMatches("/administrator", "/admin"));
+  assert.ok(pathMatches("/anything", "/"));
+});

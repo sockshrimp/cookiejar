@@ -1,6 +1,6 @@
 {
   "name": "cookiejar",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "description": "Browser extension that encrypts login cookies so they only work in the browser that received them.",
   "license": "MIT",
@@ -10,6 +10,7 @@
     "test:chrome": "node test/chrome-e2e.mjs",
     "test:devtools": "node test/devtools-guard.mjs",
     "test:extensions": "node test/other-extensions.mjs",
+    "test:flaws": "node test/logic-flaws.mjs",
     "build": "./scripts/build.sh"
   }
 }

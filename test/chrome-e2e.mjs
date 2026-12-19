@@ -425,7 +425,7 @@ try {
     const tp = await thief.newPage();
     const tcdp = await tp.createCDPSession();
     await tcdp.send("Network.setCookie", {
-      name: "__cj__sid", value: sid.value, domain: ".cookiejar.test", path: "/", secure: true, httpOnly: true,
+      name: "__cj__sid", value: sid.value, domain: ".cookiejar.test", path: "/__cookiejar__/", secure: true, httpOnly: true,
     });
     await tp.goto("https://cookiejar.test/echo");
     const thiefSeen = await tp.evaluate(() => document.body.innerText);

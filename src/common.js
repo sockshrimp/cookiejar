@@ -1,6 +1,6 @@
 // Code shared by the Chrome and Firefox background scripts.
-import { encryptValue, decryptValue, isEncrypted, isLegacy } from "./crypto.js";
-import { bareDomain, hostMatches, isExcluded, cookieScope } from "./cookies.js";
+import { encryptValue, decryptValue, isEncrypted, isLegacy, encryptedLength } from "./crypto.js";
+import { bareDomain, hostMatches, cookieScope, cookieExcluded } from "./cookies.js";
 
 export const api = globalThis.browser ?? globalThis.chrome;
 export const IS_FIREFOX = typeof globalThis.browser !== "undefined" &&
@@ -54,6 +54,29 @@ export const VAULT_PREFIX = "__cj__";
 export const isVaultName = (name) => name.startsWith(VAULT_PREFIX);
 export const vaultName = (name) => VAULT_PREFIX + name;
 export const realName = (name) => name.slice(VAULT_PREFIX.length);
+// The vault copy lives under its own path, which no page ever requests, so
+// the browser doesn't send the ciphertext along with every request. (Sending
+// it doubled the size of the Cookie header, and big headers get "400 Request
+// Header Or Cookie Too Large" from many servers.) Vault copies made before
+// 0.4.2 sit at the real path and are moved on start.
+export const VAULT_PATH = "/__cookiejar__";
+export const vaultPath = (path) => VAULT_PATH + (path || "/");
+export const isVaultPath = (path) => path.startsWith(VAULT_PATH + "/");
+export const realPath = (path) => (isVaultPath(path) ? path.slice(VAULT_PATH.length) : path);
+/** The real cookie a vault copy stands for (name and path; value unchanged). */
+export const fromVault = (v) => ({ ...v, name: realName(v.name), path: realPath(v.path) });
+
+// Browsers refuse a cookie whose name and value add up to more than 4096
+// bytes. Encrypting makes a value about a third longer, so a big cookie
+// (chunked ASP.NET or NextAuth sessions, JWTs) would no longer fit: Firefox
+// would drop it on arrival and Chrome couldn't store the vault copy. Such
+// cookies are left as they are.
+const MAX_COOKIE_BYTES = 4096;
+const utf8 = new TextEncoder();
+export function fitsEncrypted(cookie) {
+  const name = utf8.encode(VAULT_PREFIX + cookie.name).length;
+  return name + encryptedLength(utf8.encode(cookie.value).length) <= MAX_COOKIE_BYTES;
+}
 
 // ---------- which cookies we protect ----------
 /** Key used to remember per-site cookie decisions. */
@@ -97,8 +120,9 @@ export function shouldProtect(cookie, settings) {
   if (!settings.enabled) return false;
   if (!cookie.httpOnly || cookie.partitionKey) return false;
   if (!cookie.value || isEncrypted(cookie.value) || isVaultName(cookie.name)) return false;
+  if (!fitsEncrypted(cookie)) return false;
   if (!IS_FIREFOX && !isChromeLockable(cookie, settings)) return false;
-  return !isExcluded(bareDomain(cookie.domain), settings.excluded);
+  return !cookieExcluded(cookie, settings.excluded);
 }
 
 // ---------- reading / writing cookies through the cookies API ----------
@@ -154,7 +178,7 @@ export async function unlockCookies(onlyHosts = null) {
   let n = 0;
   for (const c of await getAllCookies()) {
     if (!isEncrypted(c.value)) continue;
-    if (onlyHosts && !isExcluded(bareDomain(c.domain), onlyHosts)) continue;
+    if (onlyHosts && !cookieExcluded(c, onlyHosts)) continue;
     const plain = await decryptValue(c.name, c.value, cookieScope(c));
     if (plain === null) {
       const details = { url: cookieUrl(c), name: c.name, storeId: c.storeId };

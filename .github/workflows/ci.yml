@@ -36,6 +36,8 @@ jobs:
         run: sudo env "PATH=$PATH" CHROME_PATH="${{ steps.chrome.outputs.path }}" xvfb-run -a node test/devtools-guard.mjs
       - name: Other extensions (e.g. Bitwarden) keep their cookies in Chrome
         run: sudo env "PATH=$PATH" CHROME_PATH="${{ steps.chrome.outputs.path }}" npm run test:extensions
+      - name: Logic-flaw regressions (ports, WebSockets, renewals, restarts...) in Chrome
+        run: sudo env "PATH=$PATH" CHROME_PATH="${{ steps.chrome.outputs.path }}" npm run test:flaws
 
   edge:
     # Same end-to-end test in Microsoft Edge (latest stable), which runs the Chrome build.
@@ -62,3 +64,5 @@ jobs:
         run: sudo env "PATH=$PATH" CHROME_PATH="$(readlink -f "$(which microsoft-edge)")" xvfb-run -a node test/devtools-guard.mjs
       - name: Other extensions (e.g. Bitwarden) keep their cookies in Edge
         run: sudo env "PATH=$PATH" CHROME_PATH="$(readlink -f "$(which microsoft-edge)")" npm run test:extensions
+      - name: Logic-flaw regressions in Edge
+        run: sudo env "PATH=$PATH" CHROME_PATH="$(readlink -f "$(which microsoft-edge)")" npm run test:flaws

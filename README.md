@@ -111,8 +111,6 @@ a request in that moment can show it in the Network panel.
 
 - **Uninstalling without unlocking logs you out** of sites, because the jar
   still holds encrypted values. Use *More → Unlock everything and pause* first.
-- Chrome: HTTPS sites on a non-default port (e.g. `:8443`) aren't covered by
-  the header rules yet; keep such sites excluded.
 - Chrome: SameSite is emulated with the rule's first-party / third-party
   context and the top-level site, and errs towards sending less. Protected
   cookies are **not** decrypted for cross-site requests other than top-level
@@ -121,10 +119,20 @@ a request in that moment can show it in the Network panel.
   Logins embedded in another site may need *Don't protect this site*.
 - Chrome: same-site requests get protected cookies even when the page asked
   for none (`fetch(url, {credentials: "omit"})` from a sibling subdomain).
-- Chrome: on a site whose page and API live on different subdomains with only
-  host-only cookies, some requests may arrive logged out; exclude such sites.
-- Chrome: sites also receive the encrypted `__cj__<name>` copies (a few
-  hundred bytes each). They are ignored by the site and useless to anyone else.
+- Chrome: **self-check.** If a request carries a site's other SameSite
+  cookies but not a locked cookie that applies to it just as much, CookieJar's
+  rules missed a case (for example a page and API on different subdomains
+  with only host-only cookies). After two such misses CookieJar puts that
+  cookie back in the jar and stops locking it, rather than leave you signed
+  out there.
+- Chrome: the encrypted `__cj__<name>` copies are stored under the path
+  `/__cookiejar__/`, which no page requests, so they aren't sent to sites.
+- Chrome: cookies too big to stay under the browser's 4 KB limit once
+  encrypted (chunked ASP.NET / NextAuth sessions, large JWTs) are left alone.
+- Chrome: the browser caps extension rules (about 500 locked cookies). Cookies
+  past the cap are left unlocked rather than dropped.
+- Chrome: after a browser restart, tabs that loaded a protected site before
+  CookieJar's rules were back are reloaded once.
 - Chrome: only **long-lived login tokens** are locked: Secure + HttpOnly
   cookies with an expiry date and a value of 16+ characters, and not
   `SameSite=None`. `SameSite=None` cookies are meant to be sent cross-site
@@ -135,24 +143,33 @@ a request in that moment can show it in the Network panel.
   flags are left alone, because putting values back by appending to the
   `Cookie` header would briefly send a constantly changing cookie twice, and
   sites like GitHub reject that ("What‽ Your browser did something
-  unexpected"). If a site replaces a locked cookie within 10 minutes of it
-  being locked, CookieJar stops locking that cookie for that site.
+  unexpected"). If a site replaces a locked cookie with a new value twice
+  within 10 minutes of locking it, CookieJar stops locking that cookie for
+  that site. A site that only renews a cookie's expiry, or one new value
+  (signing in again), is locked again as usual.
 - Chrome: cookies that **other extensions** (Bitwarden, for example) get from
   their own servers are never locked. Chrome hides other extensions' requests
   from CookieJar, so it couldn't put such a cookie back on them, and the
   other extension would stop working. CookieJar spots these cookies because
   they arrive without a response it saw. A cookie it already locked from a
   site you visited is let go the next time that extension's server sends a
-  new one.
-- Chrome: a new cookie is locked once its site has had no new requests for a
-  second (at most 30 s later), so the switch never lands in the middle of a
-  sign-in. Until then it stays in the jar as the site set it.
+  new one. An extension that only *reads* a site's login cookie without its
+  server ever setting one (some web clippers and sidebars that embed a site)
+  can't be detected; use *Don't protect this site* for that site. The same
+  goes for checks the browser itself makes with your cookies, such as
+  Chrome's own Google-account sign-in check.
+- Chrome: a new cookie is locked once its site has had no new requests for 5
+  seconds (1.5 s after the first minute, at the latest after 10 minutes), so
+  the switch never lands in the middle of a sign-in. Until then it stays in
+  the jar as the site set it.
 - Chrome: SameSite=Strict cookies are added on same-site requests but not on
   typed URLs, bookmarks or reloads, which the rules can't tell apart from
   cross-site links. Sites still see their Lax session cookie there.
 - Partitioned (CHIPS) cookies and private/incognito windows are skipped.
 - If a site misbehaves, open the popup and choose *Don't protect this site*.
-  Its cookies are restored to normal.
+  Its cookies are restored to normal, including cookies it gets from its
+  parent domain (excluding `www.example.com` also releases `Domain=example.com`
+  cookies it receives).
 
 ## Install for development
 

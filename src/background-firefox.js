@@ -10,11 +10,12 @@
 //               before the request leaves, so the website sees the original.
 import { encryptValue, decryptValue, isEncrypted } from "./crypto.js";
 import {
-  parseSetCookie, buildSetCookie, parseCookieHeader, buildCookieHeader, isExcluded,
+  parseSetCookie, buildSetCookie, parseCookieHeader, buildCookieHeader, isExcluded, cookieExcluded,
   setCookieScope, requestScopes,
 } from "./cookies.js";
 import {
   api, getSettings, lockExisting, purgeLegacy, handlePopupMessages, watchDevtools, isGuarded,
+  fitsEncrypted,
 } from "./common.js";
 
 const FILTER = { urls: ["<all_urls>"] };
@@ -35,7 +36,11 @@ async function onHeadersReceived(details) {
     const out = [];
     for (const line of lines) {
       const c = parseSetCookie(line);
-      if (c && c.httpOnly && !c.partitioned && c.value && !isEncrypted(c.value)) {
+      // Domain= cookies set from www.example.com belong to example.com too;
+      // too-big values would no longer fit once encrypted.
+      if (c && c.httpOnly && !c.partitioned && c.value && !isEncrypted(c.value) &&
+          !(c.domain && cookieExcluded({ domain: c.domain, hostOnly: false }, settings.excluded)) &&
+          fitsEncrypted(c)) {
         c.value = await encryptValue(c.name, c.value, setCookieScope(c, host));
         out.push(buildSetCookie(c));
         changed = true;
