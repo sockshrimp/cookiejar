@@ -253,20 +253,33 @@ try {
   check("no other cookie was released by the self-check", () =>
     assert.deepEqual((s.shared || []).filter((k) => k !== "app.site2.test|sid"), []));
 
-  // 11. Browser restart with a tab opening at launch, before CookieJar's
-  //     rules exist: that tab is reloaded once they are up.
+  // 11. Browser restart that restores a tab, which loads before CookieJar's
+  //     rules exist: that tab is reloaded once they are up. (Tab restored
+  //     from the last session; some Chrome builds ignore a URL given at
+  //     launch, so that is only a fallback.)
   await text("https://restart.test/login");
   await sleep(LOCK_WAIT);
+  await page.goto("https://restart.test/whoami");
   await popup.close();
+  await sleep(1000);
   await browser.close();
   requests.length = 0;
-  browser = await launch(["https://restart.test/whoami"]);
+  browser = await launch(["--restore-last-session"]);
+  await sleep(2000);
+  if (!requests.some((r) => r.startsWith("restart.test/whoami"))) {
+    // Nothing restored: open it the other way, straight at launch.
+    await browser.close();
+    browser = await launch(["https://restart.test/whoami"]);
+  }
   await sleep(5000);
   const restartHits = requests.filter((r) => r.startsWith("restart.test/whoami"));
   console.log("restart.test/whoami requests after launch:", restartHits.map((r) => (r.includes(`sid=${SID}`) ? "IN" : "OUT")));
-  const [tab] = (await browser.pages()).filter((p) => p.url().includes("restart.test"));
-  const tabText = tab ? await tab.evaluate(() => document.body.innerText) : "(no tab)";
-  check("tab opened at launch ends up signed in", () => assert.equal(tabText, "IN"));
+  const pages = (await browser.pages()).filter((p) => p.url().includes("restart.test"));
+  const texts = await Promise.all(pages.map((p) => p.evaluate(() => document.body.innerText)));
+  check("tab restored at launch ends up signed in", () => {
+    assert.ok(texts.length, "no restored tab");
+    assert.ok(texts.every((t) => t === "IN"), texts.join(","));
+  });
 } finally {
   await browser.close();
   servers.forEach((s) => s.close());
