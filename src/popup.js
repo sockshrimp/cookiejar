@@ -1,6 +1,7 @@
 const api = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
 const send = (msg) => api.runtime.sendMessage(msg);
+const plural = (n, one, many) => (n === 1 ? one : many);
 
 let currentHost = null;
 
@@ -15,10 +16,25 @@ async function currentTabHost() {
 }
 
 async function render() {
-  const s = await send({ type: "status" });
+  const s = await send({ type: "status", host: currentHost });
+  const paused = !s.enabled;
+  document.body.classList.toggle("paused", paused);
+
   $("enabled").checked = s.enabled;
   $("devtoolsGuard").checked = s.devtoolsGuard;
+  $("statusPill").textContent = paused ? "Paused" : "On";
+  $("enabledSub").textContent = paused
+    ? "Paused. New logins aren't locked."
+    : "Locks login cookies as you sign in";
+
   $("locked").textContent = s.locked;
+  $("lockedLabel").textContent = plural(s.locked, "cookie", "cookies");
+  $("heroJar").src = paused ? "icons/jar-paused.svg" : "icons/jar-plain.svg";
+  $("heroSub").textContent = paused
+    ? (s.locked ? "still locked. New logins aren't being protected."
+      : "The jar is open. Turn protection on to lock your logins.")
+    : (s.locked ? "locked in the jar. Only this browser can open them."
+      : "in the jar yet. Sign in to a site and its login cookies are locked here.");
 
   if (currentHost) {
     const excludedRule = s.excluded.find(
@@ -26,10 +42,20 @@ async function render() {
     );
     $("site").hidden = false;
     $("host").textContent = currentHost;
-    $("siteToggle").textContent = excludedRule
-      ? "Protect this site again"
-      : "Don't protect this site";
-    $("siteToggle").onclick = async () => {
+    $("avatar").textContent = currentHost.replace(/^www\./, "").charAt(0);
+    const chip = $("siteChip");
+    chip.classList.toggle("off", !!excludedRule || paused);
+    chip.textContent = excludedRule
+      ? "Turned off for this site"
+      : paused
+        ? "Protection paused"
+        : s.siteLocked
+          ? `Protected · ${s.siteLocked} ${plural(s.siteLocked, "cookie", "cookies")} locked`
+          : "Protected · nothing to lock yet";
+    const btn = $("siteToggle");
+    btn.textContent = excludedRule ? "Protect this site again" : "Don't protect this site";
+    btn.classList.toggle("primary", !!excludedRule);
+    btn.onclick = async () => {
       await send(excludedRule
         ? { type: "include", host: excludedRule }
         : { type: "exclude", host: currentHost });
@@ -41,16 +67,19 @@ async function render() {
   list.replaceChildren();
   for (const host of s.excluded) {
     const li = document.createElement("li");
-    li.textContent = host;
+    const name = document.createElement("span");
+    name.textContent = host;
     const b = document.createElement("button");
-    b.textContent = "remove";
+    b.textContent = "Protect again";
+    b.title = `Protect ${host} again`;
     b.onclick = async () => { await send({ type: "include", host }); render(); };
-    li.append(b);
+    li.append(name, b);
     list.append(li);
   }
   if (!s.excluded.length) {
     const li = document.createElement("li");
-    li.textContent = "No sites excluded";
+    li.className = "empty";
+    li.textContent = "None. Every site is protected.";
     list.append(li);
   }
 }
@@ -63,10 +92,29 @@ $("devtoolsGuard").onchange = async (e) => {
   await send({ type: "setDevtoolsGuard", on: e.target.checked });
   render();
 };
-$("unlockAll").onclick = async () => {
+
+// "Unlock everything" signs nothing out, but undoes all protection, so it
+// asks for a second click instead of acting on a stray one.
+const unlockBtn = $("unlockAll");
+const UNLOCK_LABEL = unlockBtn.textContent;
+let confirmTimer = null;
+unlockBtn.onclick = async () => {
+  if (!unlockBtn.classList.contains("confirm")) {
+    unlockBtn.classList.add("confirm");
+    unlockBtn.textContent = "Click again to unlock everything";
+    confirmTimer = setTimeout(() => {
+      unlockBtn.classList.remove("confirm");
+      unlockBtn.textContent = UNLOCK_LABEL;
+    }, 4000);
+    return;
+  }
+  clearTimeout(confirmTimer);
+  unlockBtn.classList.remove("confirm");
+  unlockBtn.textContent = UNLOCK_LABEL;
   await send({ type: "unlockAll" });
   render();
 };
 
+$("version").textContent = "v" + api.runtime.getManifest().version;
 currentHost = await currentTabHost();
 render();

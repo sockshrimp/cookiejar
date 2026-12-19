@@ -1,6 +1,6 @@
 // Code shared by the Chrome and Firefox background scripts.
 import { encryptValue, decryptValue, isEncrypted, isLegacy } from "./crypto.js";
-import { bareDomain, isExcluded, cookieScope } from "./cookies.js";
+import { bareDomain, hostMatches, isExcluded, cookieScope } from "./cookies.js";
 
 export const api = globalThis.browser ?? globalThis.chrome;
 export const IS_FIREFOX = typeof globalThis.browser !== "undefined" &&
@@ -27,7 +27,25 @@ export async function saveSettings(patch) {
 
 api.storage.onChanged.addListener(() => {
   settingsCache = null;
+  showStatusIcon();
 });
+
+// ---------- toolbar icon ----------
+// A closed jar while protecting, a grey jar with its lid off while paused.
+export async function showStatusIcon() {
+  if (!api.action?.setIcon) return;
+  try {
+    const { enabled } = await getSettings();
+    const path = enabled
+      ? { 16: "icons/icon16.png", 32: "icons/icon32.png" }
+      : { 16: "icons/paused16.png", 32: "icons/paused32.png" };
+    await api.action.setIcon({ path });
+    await api.action.setTitle({ title: enabled ? "CookieJar: protecting your logins" : "CookieJar: paused" });
+  } catch {
+    // not fatal: the icon is only decoration
+  }
+}
+showStatusIcon();
 
 // ---------- the vault (Chrome backend) ----------
 // On Chrome a locked cookie's ciphertext lives in a companion cookie named
@@ -161,8 +179,9 @@ export async function purgeLegacy() {
   return n;
 }
 
-export async function countLocked() {
-  return (await getAllCookies()).filter((c) => isEncrypted(c.value)).length;
+export async function countLocked(host = null) {
+  return (await getAllCookies()).filter((c) =>
+    isEncrypted(c.value) && (!host || hostMatches(host, c.domain))).length;
 }
 
 // ---------- popup messages ----------
@@ -181,7 +200,12 @@ export function handlePopupMessages({
       switch (msg?.type) {
         case "status": {
           const s = await getSettings();
-          return { ...s, locked: await countLocked() };
+          const host = typeof msg.host === "string" ? msg.host : null;
+          return {
+            ...s,
+            locked: await countLocked(),
+            siteLocked: host ? await countLocked(host) : 0,
+          };
         }
         case "setEnabled": {
           await saveSettings({ enabled: !!msg.enabled });

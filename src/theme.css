@@ -1,0 +1,70 @@
+/* CookieJar design tokens and shared pieces (popup and DevTools panel).
+   Warm "cookie jar" palette: cream paper, chocolate ink, baked-dough accent. */
+:root {
+  color-scheme: light dark;
+  --bg: #fdf6ec;
+  --bg-2: #f8ecdc;
+  --card: #ffffff;
+  --ink: #3d2414;
+  --muted: #7b6353;
+  --line: #ecdcc8;
+  --accent: #c9772f;
+  --accent-ink: #ffffff;
+  --accent-soft: #fbe9d4;
+  --good: #2e7d4f;
+  --good-soft: #e3f3e8;
+  --warn: #9a5b00;
+  --warn-soft: #fcefd6;
+  --danger: #b3261e;
+  --danger-soft: #fdecea;
+  --shadow: 0 1px 2px rgba(61, 36, 20, .06), 0 4px 14px rgba(61, 36, 20, .07);
+  --radius: 14px;
+  --display: ui-rounded, "SF Pro Rounded", "Nunito", "Segoe UI Variable Display", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1411;
+    --bg-2: #241a15;
+    --card: #2a201a;
+    --ink: #f6e9da;
+    --muted: #bba491;
+    --line: #3d2f26;
+    --accent: #e39a55;
+    --accent-ink: #2a1709;
+    --accent-soft: #3c2a1c;
+    --good: #6fcf97;
+    --good-soft: #1f3327;
+    --warn: #f0b860;
+    --warn-soft: #3a2c16;
+    --danger: #ff8a80;
+    --danger-soft: #3d2120;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 6px 18px rgba(0, 0, 0, .25);
+  }
+}
+
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body {
+  margin: 0;
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, .display { font-family: var(--display); letter-spacing: -.01em; }
+a { color: var(--accent); text-decoration: none; font-weight: 600; }
+a:hover { text-decoration: underline; }
+code {
+  font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: var(--accent-soft); padding: 1px 5px; border-radius: 5px;
+}
+
+.card {
+  display: block;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 10px 12px;
+}
+.hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
