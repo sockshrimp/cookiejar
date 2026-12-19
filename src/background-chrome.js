@@ -26,8 +26,9 @@
 //
 // Rules per cookie mirror SameSite, and err towards sending *less*:
 //  * same-site requests whose top-level page is on the same site;
-//  * cross-site top-level navigations: Lax/None cookies for GET, None
-//    cookies for other methods (navigations always carry credentials);
+//  * cross-site top-level GET navigations: Lax cookies. SameSite=None
+//    cookies are never locked on Chrome (see isChromeLockable), because
+//    their cross-site uses can't be reproduced reliably;
 //  * no rule for other cross-site requests. DNR cannot see a request's
 //    credentials mode or the user's third-party-cookie setting, so a rule
 //    there would attach cookies to `fetch(url)` / `credentials: "omit"`
@@ -40,7 +41,7 @@ import {
   bareDomain, hostMatches, cookieScope, parseSetCookie, isDeletion, setCookiePath,
 } from "./cookies.js";
 import {
-  api, getSettings, shouldProtect, setCookieValue, purgeLegacy, cookieUrl,
+  api, getSettings, saveSettings, shouldProtect, setCookieValue, purgeLegacy, cookieUrl, slotKey,
   handlePopupMessages, isVaultName, realName, vaultName,
 } from "./common.js";
 
@@ -60,12 +61,6 @@ const CONTEXTS = [
     cond: { domainType: "thirdParty", resourceTypes: ["main_frame"], requestMethods: ["get"] },
     allow: (ss) => ss !== "strict",
     bonus: 1,
-  },
-  {
-    name: "cross-nav-other",
-    cond: { domainType: "thirdParty", resourceTypes: ["main_frame"], excludedRequestMethods: ["get"] },
-    allow: (ss) => ss === "no_restriction",
-    bonus: 0,
   },
 ];
 
@@ -142,7 +137,7 @@ async function buildRules() {
     for (const exact of v.hostOnly ? [true] : [true, false]) {
       for (const ctx of CONTEXTS) {
         if (!ctx.allow(ss)) continue;
-        owners.set(id, { name, domain: host, hostOnly: v.hostOnly });
+        owners.set(id, { name, domain: host, hostOnly: v.hostOnly, value });
         rules.push({
           id: id++,
           priority: 1,
@@ -169,23 +164,42 @@ let chain = Promise.resolve();
 let pending = null;
 function rebuildRules() {
   if (pending) return pending;
-  pending = chain = chain.then(async () => {
+  pending = chain = chain.then(() => {
     pending = null;
+    return applyRules();
+  });
+  return pending;
+}
+
+/**
+ * Rebuilds the rules and, at the same moment the new rules go live, runs
+ * `alongside()` (used to delete a cookie's original once its rule exists).
+ * Doing both together keeps the gap, in which a request could carry the
+ * value twice or not at all, down to a millisecond or so.
+ */
+function rebuildRulesWith(alongside) {
+  return (chain = chain.then(() => applyRules(alongside)));
+}
+
+async function applyRules(alongside = async () => {}) {
+  {
     try {
       const { rules, owners } = await buildRules();
       const old = await dnr.getSessionRules();
-      await dnr.updateSessionRules({
-        removeRuleIds: old.map((r) => r.id),
-        addRules: rules,
-      });
+      await Promise.all([
+        dnr.updateSessionRules({
+          removeRuleIds: old.map((r) => r.id),
+          addRules: rules,
+        }),
+        alongside(),
+      ]);
       ruleOwners = owners;
       scheduleExpiry();
     } catch (e) {
       console.error("CookieJar: rule rebuild failed, removing all rules", e);
       await dropAllRules();
     }
-  });
-  return pending;
+  }
 }
 
 /** Removes the rules of cookies whose owner matches `pred` right away. */
@@ -249,10 +263,19 @@ async function lockCookie(cookie, ciphertext = null) {
   // In between, requests carry the same value twice at most, never none.
   const k = keyOf(cookie);
   locking.add(k);
+  api.storage.session.get({ lockedAt: {} }).then(({ lockedAt }) =>
+    api.storage.session.set({ lockedAt: { ...lockedAt, [k]: Date.now() } }));
   try {
     await setCookieValue({ ...cookie, name: vaultName(cookie.name) }, value);
-    await rebuildRules();
-    await removeCookie(cookie);
+    // The site may have changed or deleted the cookie while we were busy
+    // (e.g. signed out right away). Then this vault copy is already stale.
+    const now = (await api.cookies.getAll({ name: cookie.name, storeId: cookie.storeId }))
+      .find((c) => sameSlot(c, cookie));
+    if (!now || (ciphertext === null && now.value !== cookie.value)) {
+      for (const v of await findVault(cookie)) await removeCookie(v);
+      return;
+    }
+    await rebuildRulesWith(() => removeCookie(cookie));
   } finally {
     locking.delete(k);
   }
@@ -271,7 +294,14 @@ async function lockExisting() {
   const settings = await getSettings();
   let n = 0;
   for (const c of await api.cookies.getAll({ storeId: "0" })) {
-    if (isVaultName(c.name)) continue;
+    if (isVaultName(c.name)) {
+      // Locked by an older version but no longer something we lock (e.g. a
+      // session-only cookie): put the real value back.
+      const real = { ...c, name: realName(c.name) };
+      const plain = await decryptValue(real.name, c.value, cookieScope(c));
+      if (plain !== null && !shouldProtect({ ...real, value: plain }, settings)) await unlockVault(c);
+      continue;
+    }
     if (isEncrypted(c.value)) {
       // Locked in place by CookieJar 0.2: move it if it is really ours.
       if (await decryptValue(c.name, c.value, cookieScope(c)) !== null) {
@@ -299,6 +329,81 @@ async function unlockCookies(onlyHosts = null) {
   return n;
 }
 
+// ---- lock only while the site is quiet ----
+// Moving a cookie into the vault takes two steps (add its rule, delete the
+// original) that can't happen at exactly the same instant. A request sent in
+// between would carry the cookie twice or not at all, and some sites (GitHub)
+// reject a duplicated cookie or show a 404. So new cookies are locked only
+// once no request to their site has started for a while. Until then the
+// browser keeps sending them as usual (and they stay in memory; Chrome writes
+// cookies to disk only every 30 s or so).
+//
+// "A while" is long on purpose. Sign-in pages often move on by themselves a
+// second or two after the new cookies arrive (GitHub Mobile 2FA: the
+// background poll signs you in, the page shows a tick, then navigates), and
+// that navigation must not land in the middle of a lock. Busy sites that are
+// never quiet that long get a shorter quiet window later on.
+const QUIET_STEPS = [
+  [0, 5000], // waited < 1 min: need 5 s without a request
+  [60_000, 1500], // then 1.5 s
+  [10 * 60_000, 0], // after 10 min, lock anyway
+];
+const quietNeeded = (waited) => QUIET_STEPS.filter(([after]) => waited >= after).pop()[1];
+const activity = new Map(); // host -> { last: ms, open: Map(requestId -> start) }
+
+function track(host) {
+  if (!activity.has(host)) activity.set(host, { last: 0, open: new Map() });
+  return activity.get(host);
+}
+api.webRequest.onBeforeRequest.addListener((d) => {
+  try {
+    const a = track(new URL(d.url).hostname.toLowerCase());
+    a.last = Date.now();
+    if (d.type !== "websocket") a.open.set(d.requestId, a.last);
+  } catch { /* ignore */ }
+}, { urls: ["https://*/*"] });
+const done = (d) => {
+  try { activity.get(new URL(d.url).hostname.toLowerCase())?.open.delete(d.requestId); } catch { /* ignore */ }
+};
+api.webRequest.onCompleted.addListener(done, { urls: ["https://*/*"] });
+api.webRequest.onErrorOccurred.addListener(done, { urls: ["https://*/*"] });
+
+function siteIsQuiet(domain, quietMs) {
+  if (quietMs <= 0) return true;
+  const now = Date.now();
+  for (const [host, a] of activity) {
+    if (!hostMatches(host, domain) && !hostMatches(domain, host)) continue;
+    if (now - a.last < quietMs) return false;
+    // Long-lived requests (long polling, streams) don't count after 10 s.
+    for (const [id, start] of a.open) {
+      if (now - start > 10_000) a.open.delete(id);
+      else return false;
+    }
+  }
+  return true;
+}
+
+const scheduled = new Map(); // keyOf(cookie) -> first seen (ms)
+function scheduleLock(cookie) {
+  const k = keyOf(cookie);
+  if (scheduled.has(k)) return;
+  scheduled.set(k, Date.now());
+  const tick = async () => {
+    const first = scheduled.get(k);
+    if (first === undefined) return;
+    if (!siteIsQuiet(bareDomain(cookie.domain), quietNeeded(Date.now() - first))) {
+      setTimeout(tick, 250);
+      return;
+    }
+    scheduled.delete(k);
+    // Lock the cookie as it is now (the site may have changed it meanwhile).
+    const now = (await api.cookies.getAll({ name: cookie.name, storeId: cookie.storeId }))
+      .find((c) => sameSlot(c, cookie));
+    if (now && shouldProtect(now, await getSettings())) await lockCookie(now);
+  };
+  setTimeout(tick, 250);
+}
+
 // ---- storage side: lock cookies as they land in the jar ----
 api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
   if (cookie.storeId !== "0") return;
@@ -321,8 +426,21 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
     }
     return;
   }
+  // The site replaced a cookie we hold locked. If that happens soon after
+  // locking, it is a cookie the site rotates: stop locking it (see
+  // isChromeLockable) and leave the new value in place.
+  const vaults = await findVault(cookie);
+  if (vaults.length) {
+    const lockedAt = (await api.storage.session.get({ lockedAt: {} })).lockedAt[keyOf(cookie)];
+    if (lockedAt && Date.now() - lockedAt < 10 * 60_000) {
+      const volatile = [...new Set([...(settings.volatile || []), slotKey(cookie)])];
+      await saveSettings({ volatile });
+      for (const v of vaults) await removeCookie(v);
+      return;
+    }
+  }
   if (shouldProtect(cookie, settings)) {
-    await lockCookie(cookie); // replaces any older vault copy
+    scheduleLock(cookie); // replaces any older vault copy once the site is quiet
     return;
   }
   // A value we don't lock (e.g. emptied, or the site is excluded) replaces a
@@ -337,7 +455,9 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
 // doesn't fire cookies.onChanged at all, so deletions are applied here.
 api.webRequest.onHeadersReceived.addListener(
   (details) => {
-    if (!ruleOwners.size || !details.responseHeaders) return;
+    // Runs even when no rules exist yet: a lock may be in progress, and a
+    // deletion must still remove its vault copy.
+    if (!details.responseHeaders) return;
     let host;
     try { host = new URL(details.url).hostname.toLowerCase(); } catch { return; }
     for (const h of details.responseHeaders) {
@@ -346,7 +466,9 @@ api.webRequest.onHeadersReceived.addListener(
         const c = parseSetCookie(line);
         if (!c) continue;
         const domain = c.domain || host;
-        const touches = (o) => o.name === c.name &&
+        // Only rules holding a *different* value: if cookies.onChanged was
+        // faster and the rules already carry this value, keep them.
+        const touches = (o) => o.name === c.name && o.value !== c.value &&
           (o.hostOnly ? !c.domain && o.domain === host : o.domain === domain);
         dropRules(touches);
         if (isDeletion(c)) {
@@ -377,7 +499,13 @@ api.runtime.onInstalled.addListener(async () => {
 });
 
 // Service worker start (browser launch or wake-up): rules are memory-only,
-// so make sure they exist before anything else.
-rebuildRules();
+// so make sure they exist before anything else. Then pick up cookies whose
+// lock was still waiting for a quiet moment when the worker was stopped.
+rebuildRules().then(async () => {
+  const settings = await getSettings();
+  for (const c of await api.cookies.getAll({ storeId: "0" })) {
+    if (!isVaultName(c.name) && !isEncrypted(c.value) && shouldProtect(c, settings)) scheduleLock(c);
+  }
+});
 
 handlePopupMessages({ afterChange: rebuildRules, lockExisting, unlockCookies });
