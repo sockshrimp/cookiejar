@@ -97,6 +97,11 @@ export function isEncrypted(value) {
     (value.startsWith(PREFIX) || LEGACY_PREFIXES.some((p) => value.startsWith(p)));
 }
 
+/** Length of encryptValue()'s output for a value of `bytes` UTF-8 bytes. */
+export function encryptedLength(bytes) {
+  return PREFIX.length + Math.ceil(((12 + bytes + 16) * 8) / 6);
+}
+
 export function isLegacy(value) {
   return typeof value === "string" && LEGACY_PREFIXES.some((p) => value.startsWith(p));
 }

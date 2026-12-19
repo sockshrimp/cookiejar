@@ -149,3 +149,44 @@ export function requestScopes(url) {
 export function isExcluded(host, excluded) {
   return excluded.some((d) => hostMatches(host, d));
 }
+
+/** True if a cookie (from the cookies API) is sent to `host`. */
+export function cookieAppliesToHost(cookie, host) {
+  const d = bareDomain(cookie.domain).toLowerCase();
+  return cookie.hostOnly ? host.toLowerCase() === d : hostMatches(host, d);
+}
+
+/** RFC 6265 5.1.4 path-match. */
+export function pathMatches(requestPath, cookiePath) {
+  if (requestPath === cookiePath) return true;
+  if (!requestPath.startsWith(cookiePath)) return false;
+  return cookiePath.endsWith("/") || requestPath[cookiePath.length] === "/";
+}
+
+/**
+ * True if the user turned CookieJar off for a site this cookie belongs to.
+ * The popup excludes the host of the open tab (say www.example.com), but the
+ * login cookie that tab gets is often set for the parent (Domain=example.com),
+ * so a cookie counts as excluded if it is sent to an excluded host, as well as
+ * if it lives on one.
+ */
+export function cookieExcluded(cookie, excluded) {
+  const d = bareDomain(cookie.domain);
+  return excluded.some((h) => hostMatches(d, h) || cookieAppliesToHost(cookie, h));
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+
+/**
+ * declarativeNetRequest regexFilter for the requests a cookie is sent on:
+ * https and wss (WebSockets carry cookies too), on any port (cookies ignore
+ * ports, so a site on :8443 gets them like one on :443), for `host` or, for
+ * Domain= cookies, also its subdomains, and under `path` on a "/" boundary
+ * ("/admin" must not match "/administrator").
+ */
+export function cookieUrlRegex(host, path, hostOnly) {
+  const h = hostOnly ? escapeRe(host) : `(?:[^/?#@:]+\\.)?${escapeRe(host)}`;
+  const p = path || "/";
+  const tail = p.endsWith("/") ? escapeRe(p) : `${escapeRe(p)}(?:[/?#]|$)`;
+  return `^(?:https|wss)://${h}(?::[0-9]+)?${tail}`;
+}
