@@ -290,7 +290,10 @@ async function lockCookie(cookie, ciphertext = null) {
 async function unlockVault(v) {
   const name = realName(v.name);
   const plain = await decryptValue(name, v.value, cookieScope(v));
-  if (plain !== null) await setCookieValue({ ...v, name }, plain);
+  if (plain !== null) {
+    ownWrites.set(keyOf({ ...v, name }), Date.now());
+    await setCookieValue({ ...v, name }, plain);
+  }
   await removeCookie(v);
 }
 
@@ -423,6 +426,21 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
   }
   if (removed) return; // includes our own removal after vaulting
 
+  // Set by a request CookieJar can't see (another extension's, or the
+  // browser's own): stop locking this cookie for good. Only HttpOnly cookies
+  // matter here; page scripts can't set those, so every HttpOnly cookie comes
+  // from a response or from the cookies API.
+  if (cookie.httpOnly && !wroteItOurselves(cookie) && !(await sawSetCookie(cookie))) {
+    const settings = await getSettings();
+    const key = slotKey(cookie);
+    if (!(settings.shared || []).includes(key)) {
+      await saveSettings({ shared: [...(settings.shared || []), key] });
+    }
+    scheduled.delete(keyOf(cookie));
+    for (const v of await findVault(cookie)) await removeCookie(v);
+    return;
+  }
+
   // Set from a tab under the DevTools guard while we hold a locked value for
   // the same cookie: keep ours, drop the site's (likely anonymous) one. The
   // response observer may run a moment after this event, so wait briefly.
@@ -483,9 +501,63 @@ function guardWrite(cookie) {
   return t !== undefined && t > Date.now();
 }
 
+// ---- cookies set where CookieJar can't see ----
+// Chrome hides other extensions' requests from CookieJar (webRequest and DNR
+// both skip them). So when e.g. Bitwarden's background page calls its server,
+// the cookies that server sets land in the jar, but if CookieJar locked them,
+// no rule would ever put them back on Bitwarden's next request: Bitwarden
+// would lose its cookie and stop loading. We record every Set-Cookie we do
+// see; an HttpOnly cookie that appears without one came from somewhere else.
+const seenSetCookies = new Map(); // name -> [{ host, at }]
+const ownWrites = new Map(); // keyOf(cookie) -> when CookieJar wrote it back
+const SEEN_FOR = 15_000;
+
+function recordSetCookie(name, host) {
+  const t = Date.now();
+  const list = (seenSetCookies.get(name) || []).filter((e) => t - e.at < SEEN_FOR);
+  list.push({ host, at: t });
+  seenSetCookies.set(name, list);
+  if (seenSetCookies.size > 2000) {
+    for (const [n, l] of seenSetCookies) if (l.every((e) => t - e.at >= SEEN_FOR)) seenSetCookies.delete(n);
+  }
+}
+
+function wroteItOurselves(cookie) {
+  const k = keyOf(cookie);
+  const t = ownWrites.get(k);
+  if (t === undefined) return false;
+  ownWrites.delete(k);
+  return Date.now() - t < 10_000;
+}
+
+/**
+ * True if a response CookieJar saw set this cookie. The response event and
+ * cookies.onChanged arrive in either order, so wait up to 1.5 s for it.
+ */
+async function sawSetCookie(cookie) {
+  const domain = bareDomain(cookie.domain);
+  const seen = () => (seenSetCookies.get(cookie.name) || []).some((e) =>
+    Date.now() - e.at < SEEN_FOR && (cookie.hostOnly ? e.host === domain : hostMatches(e.host, domain)));
+  for (let i = 0; i < 15; i++) {
+    if (seen()) return true;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return seen();
+}
+
 api.webRequest.onHeadersReceived.addListener(
   async (details) => {
     if (!details.responseHeaders) return;
+    try {
+      const host = new URL(details.url).hostname.toLowerCase();
+      for (const h of details.responseHeaders) {
+        if (h.name.toLowerCase() !== "set-cookie" || !h.value) continue;
+        for (const line of h.value.split("\n")) {
+          const c = parseSetCookie(line);
+          if (c) recordSetCookie(c.name, host);
+        }
+      }
+    } catch { /* ignore */ }
     const guarded = guardedTabs().has(details.tabId) && (await getSettings()).devtoolsGuard;
     if (guarded) {
       let host;
