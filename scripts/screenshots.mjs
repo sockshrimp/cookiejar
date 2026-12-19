@@ -42,7 +42,7 @@ try {
   const sw = await (await browser.waitForTarget((t) => t.type() === "service_worker")).worker();
   const extId = new URL(sw.url()).host;
   const jar = (await (await page.createCDPSession()).send("Storage.getCookies")).cookies
-    .find((c) => c.name === "session").value;
+    .find((c) => c.name === "__cj__session").value;
 
   // Real popup, opened on the signed-in tab.
   await page.bringToFront();
@@ -80,9 +80,9 @@ try {
   await shot.setContent(frame(`
     <div style="width:100%">
       <h1 style="font-size:44px;margin:0 0 20px">What a cookie thief gets</h1>
-      ${box("Saved in your browser's cookie file", `session=${jar}`, "#f0a35e")}
+      ${box("Saved in your browser's cookie file", `__cj__session=${jar}`, "#f0a35e")}
       ${box("Sent to mail.example.com by your browser", "session=s3cr3t-session-token", "#6fd39a")}
-      ${box("Sent from the thief's browser with the copied cookie", `session=${jar.slice(0, 40)}… → not signed in`, "#ef6b6b")}
+      ${box("Sent from the thief's browser with the copied cookie", `__cj__session=${jar.slice(0, 34)}… → not signed in`, "#ef6b6b")}
     </div>`));
   await shot.screenshot({ path: "store/screenshots/2-how-it-works.png" });
 

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+  <style>body { width: auto; max-width: 640px; padding: 16px; }</style>
+</head>
+<body>
+  <header>
+    <img src="icons/icon32.png" alt="" width="24" height="24">
+    <h1>Login cookies are hidden in this tab</h1>
+  </header>
+  <p>While DevTools is open, CookieJar keeps your real login cookies out of
+  this tab's requests. That way the Network panel, screenshots, screen shares
+  and exported HAR files only ever show scrambled <code>cl2.</code> values.</p>
+  <p>Sites in this tab may act as if you are signed out. Close DevTools and
+  reload to sign back in.</p>
+  <p class="hint">Need to debug a signed-in session? Turn off <em>Hide login
+  cookies from DevTools</em> in the CookieJar toolbar popup. Never share your
+  screen or a HAR file while it is off.</p>
+</body>
+</html>

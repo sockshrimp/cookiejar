@@ -13,12 +13,15 @@ import {
   parseSetCookie, buildSetCookie, parseCookieHeader, buildCookieHeader, isExcluded,
   setCookieScope, requestScopes,
 } from "./cookies.js";
-import { api, getSettings, lockExisting, purgeLegacy, handlePopupMessages } from "./common.js";
+import {
+  api, getSettings, lockExisting, purgeLegacy, handlePopupMessages, watchDevtools, isGuarded,
+} from "./common.js";
 
 const FILTER = { urls: ["<all_urls>"] };
 
 // ---- incoming: encrypt HttpOnly cookies as they arrive ----
 async function onHeadersReceived(details) {
+  if (await isGuarded(details.tabId)) return guardResponse(details);
   const settings = await getSettings();
   if (!settings.enabled) return {};
   const host = new URL(details.url).hostname.toLowerCase();
@@ -53,6 +56,7 @@ async function onHeadersReceived(details) {
 // carry (see requestScopes), so a stolen value planted as a cookie on another
 // site is dropped instead of being decrypted for that site.
 async function onBeforeSendHeaders(details) {
+  const guarded = await isGuarded(details.tabId);
   let changed = false;
   let scopes = null;
   for (const header of details.requestHeaders) {
@@ -61,7 +65,11 @@ async function onBeforeSendHeaders(details) {
     const pairs = parseCookieHeader(header.value);
     const out = [];
     for (const p of pairs) {
-      if (isEncrypted(p.value)) {
+      if (isEncrypted(p.value) && guarded) {
+        // DevTools guard: leave the real value out entirely, so the Network
+        // panel never shows it. The site in this tab acts signed out.
+        changed = true;
+      } else if (isEncrypted(p.value)) {
         const plain = await decryptValue(p.name, p.value, scopes);
         changed = true;
         if (plain !== null) out.push({ name: p.name, value: plain });
@@ -73,6 +81,25 @@ async function onBeforeSendHeaders(details) {
     header.value = buildCookieHeader(out);
   }
   return changed ? { requestHeaders: details.requestHeaders } : {};
+}
+
+// DevTools guard, responses: the site saw no login cookie and may hand out a
+// fresh anonymous one. Don't let it replace a cookie we hold locked.
+async function guardResponse(details) {
+  const locked = new Set(
+    (await api.cookies.getAll({ url: details.url, firstPartyDomain: null }))
+      .filter((c) => isEncrypted(c.value)).map((c) => c.name)
+  );
+  if (!locked.size) return {};
+  let changed = false;
+  details.responseHeaders = details.responseHeaders.filter((h) => {
+    if (h.name.toLowerCase() !== "set-cookie" || !h.value) return true;
+    const keep = h.value.split("\n").filter((line) => !locked.has(parseSetCookie(line)?.name));
+    if (keep.length !== h.value.split("\n").length) changed = true;
+    h.value = keep.join("\n");
+    return keep.length > 0;
+  });
+  return changed ? { responseHeaders: details.responseHeaders } : {};
 }
 
 api.webRequest.onHeadersReceived.addListener(
@@ -87,3 +114,4 @@ api.runtime.onInstalled.addListener(async () => {
   await lockExisting();
 });
 handlePopupMessages();
+watchDevtools(() => {});

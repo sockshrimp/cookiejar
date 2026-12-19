@@ -17,6 +17,7 @@ async function currentTabHost() {
 async function render() {
   const s = await send({ type: "status" });
   $("enabled").checked = s.enabled;
+  $("devtoolsGuard").checked = s.devtoolsGuard;
   $("locked").textContent = s.locked;
 
   if (currentHost) {
@@ -56,6 +57,10 @@ async function render() {
 
 $("enabled").onchange = async (e) => {
   await send({ type: "setEnabled", enabled: e.target.checked });
+  render();
+};
+$("devtoolsGuard").onchange = async (e) => {
+  await send({ type: "setDevtoolsGuard", on: e.target.checked });
   render();
 };
 $("unlockAll").onclick = async () => {

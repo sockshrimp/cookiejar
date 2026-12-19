@@ -32,6 +32,8 @@ jobs:
           npm i --no-save puppeteer-core
           # the test site listens on port 443
           sudo env "PATH=$PATH" CHROME_PATH="${{ steps.chrome.outputs.path }}" npm run test:chrome
+      - name: DevTools guard test in Chrome (needs a display)
+        run: sudo env "PATH=$PATH" CHROME_PATH="${{ steps.chrome.outputs.path }}" xvfb-run -a node test/devtools-guard.mjs
 
   edge:
     # Same end-to-end test in Microsoft Edge (latest stable), which runs the Chrome build.
@@ -54,3 +56,5 @@ jobs:
         run: |
           npm i --no-save puppeteer-core
           sudo env "PATH=$PATH" CHROME_PATH="$(readlink -f "$(which microsoft-edge)")" npm run test:chrome
+      - name: DevTools guard test in Edge (needs a display)
+        run: sudo env "PATH=$PATH" CHROME_PATH="$(readlink -f "$(which microsoft-edge)")" xvfb-run -a node test/devtools-guard.mjs
