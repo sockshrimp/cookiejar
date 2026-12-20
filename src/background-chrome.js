@@ -48,7 +48,7 @@ import {
 import {
   api, getSettings, saveSettings, shouldProtect, setCookieValue, purgeLegacy, cookieUrl, slotKey,
   handlePopupMessages, isVaultName, realName, vaultName, vaultPath, isVaultPath, fromVault,
-  watchDevtools, guardedTabs,
+  watchDevtools, guardedTabs, isVaultPart, vaultPartName, splitVaultValue, MAX_VAULT_PARTS,
 } from "./common.js";
 
 const dnr = api.declarativeNetRequest;
@@ -91,8 +91,8 @@ let nextExpiry = Infinity;
 const locking = new Set();
 // Cookies being put back into the jar right now (their rules must go first).
 const unlocking = new Set();
-// rule id -> { name (real cookie name), domain, hostOnly, path, sameSite, key, value }
-let ruleOwners = new Map();
+// rule id -> { condition, owners: [{ name (real cookie name), domain, hostOnly, path, sameSite, key, value }] }
+let ruleDefs = new Map();
 // When the rules last changed, and when they were first built by this worker.
 let rulesChangedAt = 0;
 let rulesReadyAt = 0;
@@ -100,16 +100,38 @@ let rulesReadyAt = 0;
 const now = () => Date.now();
 const live = (c) => c.session || !c.expirationDate || c.expirationDate * 1000 > now();
 
-/** Builds the session rules: a few per locked (vaulted) cookie. */
+/** The header rule for a group of cookies that go out on the same requests. */
+function makeRule(id, group) {
+  return {
+    id,
+    priority: 1,
+    action: {
+      type: "modifyHeaders",
+      requestHeaders: [{
+        header: "cookie",
+        operation: "append",
+        value: group.owners.map((o) => `${o.name}=${o.value}`).join("; "),
+      }],
+    },
+    condition: group.condition,
+  };
+}
+
+/**
+ * Builds the session rules. Locked cookies that are sent on exactly the same
+ * requests (same host, path, host-only flag and context, which is the usual
+ * case for a site's several login cookies) share one rule, so the rule cap
+ * covers far more cookies than one rule per cookie did.
+ */
 async function buildRules() {
   const all = (await api.cookies.getAll({ storeId: "0" })).filter(live);
   nextExpiry = Infinity;
-  const owners = new Map();
+  const defs = new Map();
 
-  const realKeys = new Set(all.filter((c) => !isVaultName(c.name)).map(keyOf));
+  const realKeys = new Set(all.filter((c) => !isVaultName(c.name) && !isVaultPart(c.name)).map(keyOf));
   const vault = all.filter((c) => isVaultName(c.name) && isEncrypted(c.value));
   lockedCache = new Set(vault.map((c) => bareDomain(c.domain)));
-  if (!vault.length) return { rules: [], owners };
+  if (!vault.length) return { rules: [], defs };
 
   // A host's "site" for topDomains: the broadest cookie domain it falls
   // under. Cookies can't be set on public suffixes, so this never widens to
@@ -122,9 +144,8 @@ async function buildRules() {
   // Network panel (and screenshots or screen shares of it) never shows them.
   const guard = (await getSettings()).devtoolsGuard ? [...guardedTabs()] : [];
 
-  const rules = [];
+  const groups = new Map(); // condition key -> { condition, owners }
   const overflow = [];
-  let id = 1;
   for (const v of vault) {
     const real = fromVault(v);
     const name = real.name;
@@ -133,41 +154,48 @@ async function buildRules() {
     // The site has just set this cookie again and it is not vaulted yet: the
     // browser sends the new value itself, so don't add the old one.
     if (realKeys.has(k) && !locking.has(k)) continue;
-    const value = await decryptValue(name, v.value, cookieScope(v));
-    if (value === null) continue; // not ours / planted / corrupt
+    const value = await decryptValue(name, readVault(v, all), cookieScope(v));
+    if (value === null) continue; // not ours / planted / corrupt / a part missing
 
     const host = bareDomain(v.domain);
+    const path = real.path || "/";
     const ss = v.sameSite === "unspecified" ? "lax" : v.sameSite;
     const contexts = CONTEXTS.filter((ctx) => ctx.allow(ss));
-    if (rules.length + contexts.length > RULE_LIMIT) {
+    const regex = cookieUrlRegex(host, path, v.hostOnly);
+    const gkey = (ctx) => `${ctx.name}|${regex}|${host}`;
+    const fresh = contexts.filter((ctx) => !groups.has(gkey(ctx))).length;
+    if (groups.size + fresh > RULE_LIMIT) {
       overflow.push(v);
       continue;
     }
     if (!v.session && v.expirationDate) nextExpiry = Math.min(nextExpiry, v.expirationDate * 1000);
+    const owner = { name, domain: host, hostOnly: v.hostOnly, path, sameSite: ss, key: k, value };
     for (const ctx of contexts) {
-      owners.set(id, {
-        name, domain: host, hostOnly: v.hostOnly, path: real.path || "/", sameSite: ss, key: k, value,
-      });
-      rules.push({
-        id: id++,
-        priority: 1,
-        action: {
-          type: "modifyHeaders",
-          requestHeaders: [{ header: "cookie", operation: "append", value: `${name}=${value}` }],
-        },
-        condition: {
-          regexFilter: cookieUrlRegex(host, real.path || "/", v.hostOnly),
-          isUrlFilterCaseSensitive: true,
-          requestDomains: [host],
-          resourceTypes: ALL_TYPES,
-          ...ctx.cond,
-          ...(ctx.sameSite ? { topDomains: [rootOf(host)] } : {}),
-          ...(guard.length ? { excludedTabIds: guard } : {}),
-        },
-      });
+      const g = gkey(ctx);
+      if (!groups.has(g)) {
+        groups.set(g, {
+          owners: [],
+          condition: {
+            regexFilter: regex,
+            isUrlFilterCaseSensitive: true,
+            requestDomains: [host],
+            resourceTypes: ALL_TYPES,
+            ...ctx.cond,
+            ...(ctx.sameSite ? { topDomains: [rootOf(host)] } : {}),
+            ...(guard.length ? { excludedTabIds: guard } : {}),
+          },
+        });
+      }
+      groups.get(g).owners.push(owner);
     }
   }
-  return { rules, owners, overflow };
+  const rules = [];
+  let id = 1;
+  for (const group of groups.values()) {
+    defs.set(id, group);
+    rules.push(makeRule(id++, group));
+  }
+  return { rules, defs, overflow };
 }
 
 // Serialise rebuilds so overlapping cookie events can't interleave.
@@ -195,7 +223,7 @@ function rebuildRulesWith(alongside) {
 async function applyRules(alongside = async () => {}) {
   {
     try {
-      const { rules, owners, overflow } = await buildRules();
+      const { rules, defs, overflow } = await buildRules();
       const old = await dnr.getSessionRules();
       await Promise.all([
         dnr.updateSessionRules({
@@ -204,7 +232,7 @@ async function applyRules(alongside = async () => {}) {
         }),
         alongside(),
       ]);
-      ruleOwners = owners;
+      ruleDefs = defs;
       rulesChangedAt = Date.now();
       if (!rulesReadyAt) {
         rulesReadyAt = rulesChangedAt;
@@ -213,7 +241,7 @@ async function applyRules(alongside = async () => {}) {
       scheduleExpiry();
       // Over Chrome's rule cap: put those cookies back rather than lose them.
       // (Not awaited: unlocking queues another rebuild behind this one.)
-      for (const v of overflow) unlockVault(v);
+      for (const v of overflow || []) unlockVault(v);
     } catch (e) {
       console.error("CookieJar: rule rebuild failed, removing all rules", e);
       await dropAllRules();
@@ -221,25 +249,43 @@ async function applyRules(alongside = async () => {}) {
   }
 }
 
-/** Removes the rules of cookies whose owner matches `pred` right away. */
+/**
+ * Stops adding the cookies whose owner matches `pred`, right away. A rule
+ * shared with other cookies is swapped for one without them in the same
+ * update, so those keep going out. Returns how many cookies were dropped.
+ */
 async function dropRules(pred) {
-  const ids = [...ruleOwners].filter(([, o]) => pred(o)).map(([id]) => id);
-  if (!ids.length) return 0;
-  for (const id of ids) ruleOwners.delete(id);
+  const hit = [...ruleDefs].filter(([, g]) => g.owners.some(pred));
+  if (!hit.length) return 0;
+  let n = 0;
+  let id = Math.max(0, ...ruleDefs.keys()) + 1;
+  const removeRuleIds = [];
+  const addRules = [];
+  for (const [oldId, g] of hit) {
+    ruleDefs.delete(oldId);
+    removeRuleIds.push(oldId);
+    const rest = g.owners.filter((o) => !pred(o));
+    n += g.owners.length - rest.length;
+    if (rest.length) {
+      const group = { ...g, owners: rest };
+      ruleDefs.set(id, group);
+      addRules.push(makeRule(id++, group));
+    }
+  }
   rulesChangedAt = Date.now();
   try {
-    await dnr.updateSessionRules({ removeRuleIds: ids });
+    await dnr.updateSessionRules({ removeRuleIds, addRules });
   } catch (e) {
     console.error("CookieJar: could not remove rules", e);
   }
-  return ids.length;
+  return n;
 }
 
 async function dropAllRules() {
   try {
     const old = await dnr.getSessionRules();
     await dnr.updateSessionRules({ removeRuleIds: old.map((r) => r.id) });
-    ruleOwners = new Map();
+    ruleDefs = new Map();
   } catch (e) {
     console.error("CookieJar: could not remove rules", e);
   }
@@ -282,6 +328,72 @@ function removeCookie(c) {
   return api.cookies.remove({ url: cookieUrl(c), name: c.name, storeId: c.storeId });
 }
 
+// ---- split vault copies (see splitVaultValue in common.js) ----
+const partIndex = (c, name) => {
+  const m = /^__cjp(\d+)__/.exec(c.name);
+  return m && c.name.slice(m[0].length) === name ? Number(m[1]) : null;
+};
+
+/** Cookies near the vault copy `v` in the jar (its parts are among them). */
+function jarNear(v) {
+  return api.cookies.getAll({ domain: bareDomain(v.domain), storeId: v.storeId });
+}
+
+/** The whole ciphertext of vault copy `v`: its value plus parts 1, 2... from `jar`. */
+function readVault(v, jar) {
+  const name = realName(v.name);
+  let value = v.value;
+  for (let k = 1; k < MAX_VAULT_PARTS; k++) {
+    const p = jar.find((c) => c.storeId === v.storeId && partIndex(c, name) === k && sameSlot(c, v));
+    if (!p) break;
+    value += p.value;
+  }
+  return value;
+}
+
+async function vaultValue(v) {
+  return readVault(v, await jarNear(v));
+}
+
+/** Removes the parts of `name`'s vault copy in `slot` numbered `from` and up. */
+async function removeParts(slot, name, from = 1) {
+  for (const c of await jarNear(slot)) {
+    const k = partIndex(c, name);
+    if (k !== null && k >= from && sameSlot(c, slot)) await removeCookie(c);
+  }
+}
+
+/** Removes a vault copy and its parts. */
+async function removeVault(v) {
+  await removeCookie(v);
+  await removeParts(v, realName(v.name));
+}
+
+/**
+ * Writes the vault copy of `cookie` holding `value` (ciphertext), split over
+ * several cookies if it doesn't fit in one. Parts go first, so the moment the
+ * main copy changes its parts are already there. Returns null if refused.
+ */
+async function writeVault(cookie, value) {
+  const parts = splitVaultValue(cookie.name, value);
+  if (!parts) return null;
+  const base = { ...cookie, name: vaultName(cookie.name), path: vaultPath(cookie.path) };
+  const set = (c, v) => setCookieValue(c, v).catch(() => null);
+  for (let k = 1; k < parts.length; k++) {
+    if (!(await set({ ...base, name: vaultPartName(cookie.name, k) }, parts[k]))) {
+      await removeParts(base, cookie.name);
+      return null;
+    }
+  }
+  const written = await set(base, parts[0]);
+  if (!written) {
+    await removeParts(base, cookie.name);
+    return null;
+  }
+  await removeParts(base, cookie.name, parts.length); // left over from a longer value
+  return written;
+}
+
 // One lock or unlock at a time per cookie. Without this, the install/update
 // pass (lockExisting) and the start-up pass (scheduleLock) could lock the same
 // cookie at once; the slower one then found the original gone, took that for
@@ -302,7 +414,7 @@ function lockCookie(cookie, ciphertext = null) {
     // Someone else may have got here first, or the site changed it meanwhile.
     const cur = await currentCookie(cookie);
     if (!cur || cur.value !== cookie.value) return false;
-    if (ruleOwners.size + CONTEXTS.length > RULE_LIMIT) return false;
+    if (ruleDefs.size + CONTEXTS.length > RULE_LIMIT) return false;
     const value = ciphertext ?? await encryptValue(cookie.name, cookie.value, cookieScope(cookie));
     // 1. vault copy, 2. rules that add the real value, 3. remove the original.
     // In between, requests carry the same value twice at most, never none.
@@ -310,19 +422,18 @@ function lockCookie(cookie, ciphertext = null) {
     api.storage.session.get({ lockedAt: {} }).then(({ lockedAt }) =>
       api.storage.session.set({ lockedAt: { ...lockedAt, [k]: Date.now() } }));
     try {
-      const vault = { ...cookie, name: vaultName(cookie.name), path: vaultPath(cookie.path) };
-      const written = await setCookieValue(vault, value).catch(() => null);
+      const written = await writeVault(cookie, value);
       if (!written) {
         // Refused (e.g. too big): keep the original, and drop any older vault
         // copy so it can't come back once this cookie is gone.
-        for (const v of await findVault(cookie)) await removeCookie(v);
+        for (const v of await findVault(cookie)) await removeVault(v);
         return false;
       }
       // The site may have changed or deleted the cookie while we were busy
       // (e.g. signed out right away). Then this vault copy is already stale.
       const now = await currentCookie(cookie);
       if (!now || now.value !== cookie.value) {
-        for (const v of await findVault(cookie)) await removeCookie(v);
+        for (const v of await findVault(cookie)) await removeVault(v);
         return false;
       }
       await rebuildRulesWith(() => removeCookie(cookie));
@@ -338,7 +449,7 @@ function unlockVault(v) {
   const real = fromVault(v);
   const k = keyOf(real);
   return exclusive(k, async () => {
-    const plain = await decryptValue(real.name, v.value, cookieScope(v));
+    const plain = await decryptValue(real.name, await vaultValue(v), cookieScope(v));
     if (plain !== null) {
       // Take the rules down in the same moment the real cookie goes back, so
       // no request carries it twice (GitHub rejects that).
@@ -350,7 +461,7 @@ function unlockVault(v) {
         unlocking.delete(k);
       }
     }
-    await removeCookie(v);
+    await removeVault(v);
   });
 }
 
@@ -382,7 +493,7 @@ async function lockExisting() {
       // Locked by an older version but no longer something we lock (e.g. a
       // session-only cookie): put the real value back.
       const real = fromVault(c);
-      const plain = await decryptValue(real.name, c.value, cookieScope(c));
+      const plain = await decryptValue(real.name, await vaultValue(c), cookieScope(c));
       if (plain !== null && !shouldProtect({ ...real, value: plain }, settings)) await unlockVault(c);
       continue;
     }
@@ -494,6 +605,12 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
   // Partitioned (CHIPS) cookies are never locked, and one that shares a name
   // with a locked cookie must not knock the locked one out of the vault.
   if (cookie.storeId !== "0" || cookie.partitionKey) return;
+  // Part of a split vault copy: written and removed together with the main
+  // copy. One going missing breaks that copy, so rebuild to drop its rules.
+  if (isVaultPart(cookie.name)) {
+    if (removed) rebuildRules();
+    return;
+  }
   if (isVaultName(cookie.name)) {
     if (removed) {
       // Logout, expiry or rotation: stop adding the old value at once.
@@ -520,7 +637,7 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
       await saveSettings({ shared: [...(settings.shared || []), key] });
     }
     scheduled.delete(keyOf(cookie));
-    for (const v of await findVault(cookie)) await removeCookie(v);
+    for (const v of await findVault(cookie)) await removeVault(v);
     return;
   }
 
@@ -549,7 +666,7 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
   const vaults = await findVault(cookie);
   if (vaults.length) {
     const v = vaults[0];
-    const held = await decryptValue(cookie.name, v.value, cookieScope(v));
+    const held = await decryptValue(cookie.name, await vaultValue(v), cookieScope(v));
     if (held === cookie.value) {
       // The same value again, with a new expiry: a "sliding" session that the
       // site renews as you use it. Not a rotation. The browser now sends it
@@ -557,7 +674,7 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
       // lock it again, with its new expiry, once the site is quiet.
       rebuildRules();
       if (shouldProtect(cookie, settings)) scheduleLock(cookie);
-      else for (const x of vaults) await removeCookie(x);
+      else for (const x of vaults) await removeVault(x);
       return;
     }
     // The site replaced a cookie we hold locked with a new value. Once is
@@ -571,7 +688,7 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
       if (recent(replacedAt[k])) {
         const volatile = [...new Set([...(settings.volatile || []), slotKey(cookie)])];
         await saveSettings({ volatile });
-        for (const x of vaults) await removeCookie(x);
+        for (const x of vaults) await removeVault(x);
         return;
       }
       await api.storage.session.set({ replacedAt: { ...replacedAt, [k]: Date.now() } });
@@ -583,7 +700,7 @@ api.cookies.onChanged.addListener(async ({ removed, cookie }) => {
   }
   // A value we don't lock (e.g. emptied, or the site is excluded) replaces a
   // locked one: the old vault copy must go.
-  for (const v of await findVault(cookie)) await removeCookie(v);
+  for (const v of await findVault(cookie)) await removeVault(v);
 });
 
 // ---- network side: react to Set-Cookie as early as possible ----
@@ -699,7 +816,7 @@ api.webRequest.onHeadersReceived.addListener(
               const match = fromVault(v).path === path && (c.domain
                 ? !v.hostOnly && bareDomain(v.domain) === domain
                 : v.hostOnly && bareDomain(v.domain) === host);
-              if (match) removeCookie(v);
+              if (match) removeVault(v);
             }
           });
         } else {
@@ -728,7 +845,7 @@ const strictness = (ss) => (ss === "strict" ? 2 : ss === "no_restriction" ? 0 : 
 
 function lockedFor(host, path) {
   const seen = new Map();
-  for (const o of ruleOwners.values()) {
+  for (const o of [...ruleDefs.values()].flatMap((g) => g.owners)) {
     if (!seen.has(o.key) && cookieAppliesToHost(o, host) && pathMatches(path, o.path)) seen.set(o.key, o);
   }
   return [...seen.values()];

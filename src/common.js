@@ -66,11 +66,21 @@ export const realPath = (path) => (isVaultPath(path) ? path.slice(VAULT_PATH.len
 /** The real cookie a vault copy stands for (name and path; value unchanged). */
 export const fromVault = (v) => ({ ...v, name: realName(v.name), path: realPath(v.path) });
 
+// A vault copy that doesn't fit in one cookie (the login cookie was close to
+// the browser's 4 KB limit, and encrypting makes it about a third longer) is
+// split: `__cj__<name>` holds the start of the ciphertext and
+// `__cjp1__<name>`, `__cjp2__<name>`... the rest, in the same slot. AES-GCM
+// authenticates the whole value, so a missing or stale part can only make it
+// fail to decrypt, never decrypt to something else.
+export const MAX_VAULT_PARTS = 4;
+export const vaultPartName = (name, k) => `__cjp${k}__${name}`;
+export const isVaultPart = (name) => /^__cjp\d+__/.test(name);
+
 // Browsers refuse a cookie whose name and value add up to more than 4096
 // bytes. Encrypting makes a value about a third longer, so a big cookie
 // (chunked ASP.NET or NextAuth sessions, JWTs) would no longer fit: Firefox
-// would drop it on arrival and Chrome couldn't store the vault copy. Such
-// cookies are left as they are.
+// would drop it on arrival, so Firefox leaves such cookies as they are.
+// Chrome splits the vault copy over several cookies instead.
 const MAX_COOKIE_BYTES = 4096;
 const utf8 = new TextEncoder();
 export function fitsEncrypted(cookie) {
@@ -78,7 +88,27 @@ export function fitsEncrypted(cookie) {
   return name + encryptedLength(utf8.encode(cookie.value).length) <= MAX_COOKIE_BYTES;
 }
 
+/**
+ * Splits a vault value into cookie-sized parts: [value for `__cj__<name>`,
+ * value for `__cjp1__<name>`, ...]. Returns null if it needs too many.
+ * The ciphertext is ASCII, so characters and bytes are the same here.
+ */
+export function splitVaultValue(name, value) {
+  const parts = [];
+  let rest = value;
+  for (let k = 0; rest.length && k < MAX_VAULT_PARTS; k++) {
+    const room = MAX_COOKIE_BYTES - utf8.encode(k ? vaultPartName(name, k) : VAULT_PREFIX + name).length;
+    if (room < 64) return null;
+    parts.push(rest.slice(0, room));
+    rest = rest.slice(room);
+  }
+  return rest.length ? null : parts;
+}
+
 // ---------- which cookies we protect ----------
+// A string as long as the cookie's value will be once encrypted.
+const encryptedPlaceholder = (c) => "x".repeat(encryptedLength(utf8.encode(c.value).length));
+
 /** Key used to remember per-site cookie decisions. */
 export const slotKey = (c) => `${bareDomain(c.domain)}|${c.name}`;
 
@@ -119,8 +149,10 @@ export function isChromeLockable(cookie, settings) {
 export function shouldProtect(cookie, settings) {
   if (!settings.enabled) return false;
   if (!cookie.httpOnly || cookie.partitionKey) return false;
-  if (!cookie.value || isEncrypted(cookie.value) || isVaultName(cookie.name)) return false;
-  if (!fitsEncrypted(cookie)) return false;
+  if (!cookie.value || isEncrypted(cookie.value) || isVaultName(cookie.name) || isVaultPart(cookie.name)) return false;
+  // Firefox keeps the ciphertext under the cookie's own name, so it must fit
+  // in one cookie. Chrome's vault copy can be split (see splitVaultValue).
+  if (IS_FIREFOX ? !fitsEncrypted(cookie) : !splitVaultValue(cookie.name, encryptedPlaceholder(cookie))) return false;
   if (!IS_FIREFOX && !isChromeLockable(cookie, settings)) return false;
   return !cookieExcluded(cookie, settings.excluded);
 }

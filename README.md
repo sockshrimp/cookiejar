@@ -74,7 +74,7 @@ to. Websites don't need to change anything.
   is stored there unwrapped), memory scraping, session riding through your
   running browser, and attackers on the server or network side. Details
   below.
-- No network requests, no remote code, no runtime dependencies, about 1,800
+- No network requests, no remote code, no runtime dependencies, about 1,900
   lines of plain JavaScript. Read it in an afternoon: start with
   [`src/crypto.js`](src/crypto.js).
 
@@ -231,7 +231,11 @@ been quiet, then:
    domain, expiry, SameSite and flags, at path `/__cookiejar__<original path>`.
    No page requests that path, so the browser never sends the ciphertext to
    the site (sending it doubled the header size and triggered
-   "400 Request Header Too Large" on some servers);
+   "400 Request Header Too Large" on some servers). A cookie close to the
+   browser's 4 KB limit no longer fits in one cookie once encrypted, so its
+   ciphertext is split: `__cj__<name>` holds the start and `__cjp1__<name>`
+   the rest, in the same slot. AES-GCM authenticates the whole value, so a
+   missing or stale part makes it fail to decrypt, never decrypt wrongly;
 2. installs the rules that add the real value (step 2 below);
 3. deletes the original, in the same tick as the rules go live.
 
@@ -246,11 +250,13 @@ no new request to its site, 1.5 s after the first minute, and unconditionally
 after 10 minutes. Requests that stay open longer than 10 s (long polling,
 streams) don't count as activity.
 
-**2. The rules (network side).** For each locked cookie CookieJar adds
+**2. The rules (network side).** For locked cookies CookieJar adds
 `declarativeNetRequest` **session** rules with
 `modifyHeaders → requestHeaders → cookie → append "name=value"`. Session rules
 are held in memory, never written to disk, and rebuilt from the vault when the
-service worker starts. Each rule matches:
+service worker starts. Cookies that go out on exactly the same requests (same
+host, path and context, as a site's several login cookies usually do) share
+one rule that appends `a=1; b=2`. Each rule matches:
 
 - a regex for the cookie's domain (host-only or with subdomains), path
   (on `/` boundaries), `https` and `wss`, any port;
@@ -302,9 +308,12 @@ GitHub's sign-in.
   load before the rules are back, so once they are, tabs showing a site with
   a locked cookie are reloaded once (not after an install or update of
   CookieJar itself).
-- *Rule cap.* Chromium caps session and regex rules. Cookies past the cap
-  (about 500 locked cookies) are left unlocked rather than making the whole
-  update fail.
+- *Rule cap.* Chromium allows about 1,000 regex rules per extension. Since
+  cookies on the same host and path share rules, that is about 500 *sites*
+  rather than 500 cookies. Cookies past the cap are left unlocked rather than
+  making the whole update fail. Dropping one cookie from a shared rule swaps
+  the rule for one without it in a single update, so the others keep going
+  out.
 
 ### Which cookies get locked
 
@@ -312,8 +321,8 @@ GitHub's sign-in.
 |---|---|---|
 | HttpOnly | required | required |
 | Not partitioned (CHIPS) | required | required |
-| Not in a private/incognito window | required | required |
-| Still fits the 4 KB cookie limit once encrypted | required | required |
+| Not in a private/incognito window (those never touch the disk anyway) | required | required |
+| Still fits the 4 KB cookie limit once encrypted | required | – (split over two cookies instead) |
 | Site not on your "Don't protect this site" list | required | required |
 | Secure | – | required |
 | Persistent (has an expiry; not a session cookie) | – | required |
@@ -430,62 +439,92 @@ itself.
 
 ## Known limitations
 
-**Design limits**
+Grouped by why they exist. Everything that could be fixed inside an
+extension has been; what's left is either the price of the threat model or
+something browsers don't let extensions see.
+
+**What an extension can't protect against**
 
 - **The key is on disk, in the profile.** See [Threat model](#threat-model).
   A stealer that copies the extension's IndexedDB as well as the cookie DB
-  defeats CookieJar.
+  defeats CookieJar. Fixing this for real needs a key the operating system or
+  hardware guards, which extensions can't reach (that's what
+  [DBSC](#compared-with-dbsc-and-app-bound-encryption) is for).
 - **Memory.** On Chromium decrypted values live in memory for as long as a
-  cookie is locked.
+  cookie is locked, because the header rules hold them. On Firefox they exist
+  only while a request is being sent.
 - **Uninstalling without unlocking logs you out**, because the key goes with
-  the extension and the cookie store still holds ciphertext. Use
-  *Unlock everything and pause* first.
+  the extension and the cookie store still holds ciphertext. Browsers give an
+  extension no chance to run when it's removed. Use *Unlock everything and
+  pause* first.
+
+**Things CookieJar can't see**
+
 - **Extensions that only read cookies.** An extension that reads a site's
   login cookie through the `cookies` API, without its own server ever setting
-  one (some web clippers, sidebars that embed a site), sees the ciphertext
-  and can't be detected. Use *Don't protect this site* for that site.
+  one (some web clippers, sidebars that embed a site), sees the ciphertext.
+  Reading leaves no trace CookieJar could notice. Use *Don't protect this
+  site* for that site. (Extensions whose servers *set* cookies, such as
+  Bitwarden, are detected and left alone.)
 - **The browser's own checks.** Requests the browser makes with your cookies
-  outside any tab, such as Chrome's Google-account sign-in check, don't pass
-  through extension rules. If the browser keeps saying you're signed out of
-  your Google account, use *Don't protect this site* on `google.com`.
+  outside any tab, such as Chrome's Google-account sign-in check, are hidden
+  from extensions. If the browser keeps saying you're signed out of your
+  Google account, use *Don't protect this site* on `google.com`.
 
-**Chromium only** (Firefox rewrites headers directly and has none of these)
+**Chromium trade-offs** (Firefox rewrites headers directly and has none of
+these). MV3 extensions can't edit a request's headers as it leaves, only
+declare rules in advance, and those rules can't see a request's credentials
+mode, your third-party-cookie setting or how a navigation started. Where that
+makes an exact copy of the browser's behaviour impossible, CookieJar sends
+less rather than more, or doesn't lock the cookie.
 
 - **`SameSite=None` cookies aren't locked.** They exist to be sent cross-site
   (sign-in frames, single sign-on such as Microsoft 365's
-  `login.microsoftonline.com` ↔ `office.com`), and DNR can't see a request's
-  credentials mode or your third-party-cookie setting. Locking them broke
-  those sign-ins. Some important session cookies (Microsoft's `ESTSAUTH*`, for
+  `login.microsoftonline.com` ↔ `office.com`), and whether the browser sends
+  them there depends on things rules can't see. Locking them broke those
+  sign-ins. Some important session cookies (Microsoft's `ESTSAUTH*`, for
   example) are therefore unprotected.
 - **Session-only and short cookies aren't locked.** Cookies without an expiry
-  are often rewritten on every response (GitHub's `_gh_sess`). Appending to
-  the header would briefly send a constantly changing cookie twice, and sites
-  like GitHub reject that.
-- **Protected cookies aren't added to cross-site subresource requests**
-  (third-party iframes, cross-site `fetch()` with credentials). Logins
-  embedded in another site may need *Don't protect this site*.
+  are often rewritten on every response (GitHub's `_gh_sess`). A rule can
+  only be swapped a moment after a new value arrives, so a request in that
+  moment would carry the cookie twice, and sites like GitHub reject that.
+  Values under 16 characters (`logged_in=yes`) aren't secrets.
+- **SameSite=Strict cookies aren't added on typed URLs, bookmarks or
+  reloads.** Rules see those navigations exactly like a link from another
+  site (tested on Chrome 158), so the Strict cookie is held back. Sites still
+  get their Lax session cookie there, which is what keeps you signed in.
 - **Same-site requests with `credentials: "omit"` still get locked cookies.**
   A `fetch(url, {credentials: "omit"})` to a same-site sibling origin
-  receives them, because DNR can't see the credentials mode. The browser
+  receives them, because rules can't see the credentials mode. The browser
   would have sent none.
-- **SameSite=Strict cookies aren't added on typed URLs, bookmarks or
-  reloads,** which DNR can't tell apart from cross-site links. Sites still
-  see their Lax session cookie there.
 - **The plaintext window.** A new cookie stays in the cookie store as the
   site set it until the site has been quiet (5 s, at most 10 minutes).
+  Locking sooner sent duplicated cookies during sign-in redirects.
 - **Rotation followed by an immediate redirect** can send the new value and
   then the old one in the same header for one request. Servers that take the
   first occurrence (almost all) are unaffected.
-- **Cookies over about 3 KB** (chunked ASP.NET or NextAuth sessions, large
-  JWTs) are left alone, because encryption would take them past the browser's
-  4 KB limit.
-- **Rule cap:** about 500 locked cookies; the rest are left unlocked.
+- **Rule cap:** about 500 sites' worth of locked cookies (cookies on the same
+  host and path share rules); beyond that, new ones are left unlocked.
 - **After a browser restart,** tabs that loaded a protected site before the
-  rules were back are reloaded once.
+  rules were back are reloaded once. Rules that survived restarts would have
+  to be written to disk in plaintext.
 
-**Everywhere**
+**Firefox only**
 
-- Partitioned (CHIPS) cookies and private/incognito windows are skipped.
+- **Cookies over about 3 KB** (chunked ASP.NET or NextAuth sessions, large
+  JWTs) are left alone, because Firefox stores the ciphertext under the
+  cookie's own name and encryption would take it past the browser's 4 KB
+  limit. Chromium splits such cookies over two vault cookies and locks them.
+
+**Not limitations, just scope**
+
+- **Private/incognito windows** are skipped: their cookies are never written
+  to disk, so there is nothing for a stealer to copy.
+- **Partitioned (CHIPS) cookies** are skipped. They are third-party cookies
+  kept per embedding site, not first-party logins.
+- **Cross-site subresources** (third-party iframes, cross-site `fetch()`)
+  don't get locked cookies on Chromium. Neither would they without
+  CookieJar: only `SameSite=None` cookies go there, and those aren't locked.
 - If a site misbehaves, choose *Don't protect this site* in the popup. Its
   cookies are restored, including ones it receives from its parent domain
   (excluding `www.example.com` also releases `Domain=example.com` cookies).
@@ -589,6 +628,8 @@ things:
   cookie is useless in another browser;
 - the DevTools guard keeps real values out of an inspected tab's requests;
 - cookies set by another extension's own requests are left alone.
+- cookies near the 4 KB limit are locked (split vault copies) and sent once;
+  cookies sharing a rule keep going out when one of them is logged out.
 
 There is no automated Firefox end-to-end test yet; contributions welcome.
 
