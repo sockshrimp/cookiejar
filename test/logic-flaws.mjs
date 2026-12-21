@@ -41,7 +41,9 @@ function handler(req, res) {
     case "/big": set(
       `big=${"b".repeat(3500)}; ${lax}; Max-Age=3600`,
       `mid=${"m".repeat(2900)}; ${lax}; Max-Age=3600`,
+      `huge=${"h".repeat(4000)}; ${lax}; Max-Age=3600`,
     ); return html("ok");
+    case "/logout-big": set(`big=; ${lax}; Max-Age=0`); return html("ok");
     case "/embed": return html(`<iframe src="https://${url.searchParams.get("h")}/set-partitioned"></iframe>`);
     case "/set-partitioned":
       set(`sid=PART-${"p".repeat(30)}; Path=/; Secure; HttpOnly; SameSite=None; Partitioned; Max-Age=3600`);
@@ -173,18 +175,49 @@ try {
   const re2 = await text("https://flaw.test/echo");
   check("site gets the latest value", () => assert.match(re2, new RegExp(`sid=${SID}-2(;|$)`)));
 
-  // 6. Cookies too big to encrypt are left alone, not dropped.
+  // 6. Cookies near the 4 KB limit: encrypted they no longer fit in one
+  //    cookie, so the vault copy is split over several. They share one rule
+  //    per context (same host and path), and logging out of one leaves the
+  //    others going out.
   await text("https://flaw.test/big");
   await sleep(LOCK_WAIT);
   cookies = await jar();
-  check("too-big cookie left as it is", () =>
-    assert.equal(cookies.find((c) => c.name === "big")?.value.length, 3500));
-  check("big but still fitting cookie is locked", () =>
-    assert.ok(cookies.some((c) => c.name === "__cj__mid") && !cookies.some((c) => c.name === "mid")));
+  s = await settings();
+  const names = cookies.filter((c) => c.domain === "flaw.test").map((c) => c.name);
+  console.log("flaw.test jar:", names.join(" "));
+  check("big cookies are locked, not left as they are", () => {
+    for (const n of ["big", "mid", "huge"]) {
+      assert.ok(names.includes(`__cj__${n}`), `${n} vaulted`);
+      assert.ok(!names.includes(n), `${n} original gone`);
+    }
+  });
+  check("vault copies too big for one cookie are split", () => {
+    assert.ok(names.includes("__cjp1__big") && names.includes("__cjp1__huge"));
+    assert.ok(!names.includes("__cjp1__mid"));
+    assert.ok(!(s.shared || []).some((k) => k.includes("__cjp")));
+  });
   const bigEcho = await text("https://flaw.test/echo");
-  check("site receives both", () => {
-    assert.match(bigEcho, /big=b{3500}/);
-    assert.match(bigEcho, /mid=m{2900}/);
+  check("site receives each big cookie exactly once", () => {
+    assert.match(bigEcho, /(^|; )big=b{3500}(;|$)/);
+    assert.match(bigEcho, /(^|; )mid=m{2900}(;|$)/);
+    assert.match(bigEcho, /(^|; )huge=h{4000}(;|$)/);
+    assert.equal(bigEcho.split("huge=").length - 1, 1);
+    assert.doesNotMatch(bigEcho, /__cj/);
+  });
+  const flawRules = (await sw.evaluate(() => chrome.declarativeNetRequest.getSessionRules()))
+    .filter((r) => r.condition.requestDomains?.[0] === "flaw.test");
+  console.log("flaw.test rules:", flawRules.length);
+  check("cookies on the same host and path share rules", () => assert.equal(flawRules.length, 2));
+  await text("https://flaw.test/logout-big");
+  await sleep(1500);
+  cookies = await jar();
+  const afterLogout = await text("https://flaw.test/echo");
+  check("logging out of a split cookie removes all its parts", () =>
+    assert.ok(!cookies.some((c) => /^(__cj__|__cjp\d+__)?big$/.test(c.name))));
+  check("and the cookies sharing its rule still go out", () => {
+    assert.doesNotMatch(afterLogout, /(^|; )big=/);
+    assert.match(afterLogout, /(^|; )mid=m{2900}(;|$)/);
+    assert.match(afterLogout, /(^|; )huge=h{4000}(;|$)/);
   });
 
   // 7. A partitioned cookie with the same name (set inside another site's
